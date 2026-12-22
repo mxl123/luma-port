@@ -1,0 +1,328 @@
+use crate::{video::Frame, Hub};
+use anyhow::{ensure, Result};
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    schemars::JsonSchema,
+    tool, tool_handler, tool_router,
+    transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    },
+    ErrorData, ServerHandler,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Instant};
+
+type Reply = Result<CallToolResult, ErrorData>;
+
+pub async fn serve(hub: Hub, port: u16, token: &str, ready: impl FnOnce(u16)) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let port = listener.local_addr()?.port();
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_max_request_body_bytes(64 * 1024)
+        .with_allowed_hosts([format!("127.0.0.1:{port}"), format!("localhost:{port}")])
+        .enforce_origin_validation();
+    let api = Phone {
+        hub,
+        tool_router: Phone::tool_router(),
+    };
+    let service: StreamableHttpService<Phone, LocalSessionManager> =
+        StreamableHttpService::new(move || Ok(api.clone()), Default::default(), config);
+    let router = axum::Router::new().route_service(&format!("/mcp/{token}"), service);
+    ready(port);
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Phone {
+    hub: Hub,
+    tool_router: ToolRouter<Self>,
+}
+
+macro_rules! params {
+    ($t:ident { $($n:ident : $ty:ty),* }) => {
+        #[derive(Deserialize,Serialize,JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        struct $t { $( $n: $ty, )* }
+    }
+}
+params!(Point { x: f64, y: f64 });
+params!(Tap { x:f64, y:f64, observe:Option<bool>, observe_region:Option<[f64;4]> });
+params!(Hold { x:f64, y:f64, ms: Option<u64> });
+params!(Swipe { x1:f64, y1:f64, x2:f64, y2:f64, duration_ms:Option<u64> });
+params!(Scroll { dy:i32, dx:Option<i32> });
+params!(TypeText { text: String });
+params!(Key { combo: String });
+params!(Screenshot { max_side:Option<u32>, fresh:Option<bool> });
+params!(Watch { timeout_ms:Option<u64>, settle_ms:Option<u64>, max_side:Option<u32> });
+
+fn success(val: Value) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(val.to_string())])
+}
+fn fail(e: anyhow::Error) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))])
+}
+
+impl Phone {
+    fn info(&self) -> Value {
+        let (w, h) = self.hub.size();
+        json!({"width":w,"height":h,"paused":self.hub.control.paused(),
+            "coordinate_origin":"top-left","stream":self.hub.video.info()})
+    }
+    fn finish(&self, name: &'static str, start: Instant, result: Result<CallToolResult>) -> Reply {
+        self.hub.record(name, start.elapsed(), result.is_ok());
+        Ok(result.unwrap_or_else(fail))
+    }
+
+    async fn picture(
+        &self,
+        f: Arc<Frame>,
+        side: Option<u32>,
+        extra: Value,
+    ) -> Result<CallToolResult> {
+        let size = self.hub.size();
+        let _permit = self
+            .hub
+            .encoders
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!("screenshot busy, retry shortly"))?;
+        let epoch = f.epoch;
+        let mut shot =
+            tokio::task::spawn_blocking(move || f.screenshot(size, side.unwrap_or(1024))).await??;
+        ensure!(
+            self.hub.video.latest()?.epoch == epoch,
+            "mirror session changed"
+        );
+        if !extra.is_null() {
+            shot.meta["result"] = extra;
+        }
+        Ok(CallToolResult::success(vec![
+            ContentBlock::image(shot.data, "image/jpeg"),
+            ContentBlock::text(shot.meta.to_string()),
+        ]))
+    }
+
+    async fn action(
+        &self,
+        name: &'static str,
+        args: Value,
+        observe: bool,
+        region: Option<[f64; 4]>,
+    ) -> Reply {
+        let start = Instant::now();
+        let result = async {
+            ensure!(
+                region.is_none() || observe,
+                "observe_region requires observe=true"
+            );
+            let prior = if observe {
+                let frame = self.hub.video.latest()?;
+                let region = region
+                    .map(|r| crate::video::Region::new(&frame, self.hub.size(), r))
+                    .transpose()?;
+                Some((frame, region))
+            } else {
+                None
+            };
+            let ctrl = self.hub.control.clone();
+            let val = tokio::task::spawn_blocking(move || ctrl.call(name, &args)).await??;
+            if let Some((before, region)) = prior {
+                // HID already ran. Never turn observation failure into an invitation to retry a press.
+                let after = async {
+                    let (changed, frame) = match region {
+                        Some(r) => self.hub.video.region_change(before, r).await?,
+                        None => self.hub.video.change(850, 80, Some(before)).await?,
+                    };
+                    self.picture(frame, None, json!({"action":val,"changed":changed}))
+                        .await
+                }
+                .await;
+                return Ok(after.unwrap_or_else(|e| {
+                    success(json!({"action":val,"observation_error":e.to_string()}))
+                }));
+            }
+            Ok(success(val))
+        }
+        .await;
+        self.finish(name, start, result)
+    }
+
+    async fn watch(&self, p: Watch, picture: bool) -> Reply {
+        let start = Instant::now();
+        let result = async {
+            let timeout = p.timeout_ms.unwrap_or(3000);
+            let (changed, f) = self
+                .hub
+                .video
+                .change(timeout, p.settle_ms.unwrap_or(120.min(timeout)), None)
+                .await?;
+            let val =
+                json!({"changed":changed,"seq":f.seq,"elapsed_ms":start.elapsed().as_millis()});
+            if picture {
+                self.picture(f, p.max_side, val).await
+            } else {
+                Ok(success(val))
+            }
+        }
+        .await;
+        self.finish(
+            if picture {
+                "observe_change"
+            } else {
+                "wait_change"
+            },
+            start,
+            result,
+        )
+    }
+}
+
+#[tool_router]
+impl Phone {
+    #[tool(description = "Query ESP32 HID connection, calibration and transport status.")]
+    async fn status(&self) -> Reply {
+        self.action("status", json!({}), false, None).await
+    }
+
+    #[tool(
+        description = "Get configured portrait coordinate size and mirror status. Works even when disconnected."
+    )]
+    async fn screen_info(&self) -> Reply {
+        self.finish("screen_info", Instant::now(), Ok(success(self.info())))
+    }
+
+    #[tool(
+        description = "Get mirror connection, frame sequence, size, frame age and measured FPS."
+    )]
+    async fn stream_status(&self) -> Reply {
+        self.finish(
+            "stream_status",
+            Instant::now(),
+            Ok(success(self.hub.video.info())),
+        )
+    }
+
+    #[tool(
+        description = "Get latest JPEG and coordinate mapping. max_side defaults to 1024 (128..2160). fresh rejects frames over 1.5 seconds old."
+    )]
+    async fn screenshot(&self, Parameters(p): Parameters<Screenshot>) -> Reply {
+        let start = Instant::now();
+        let result = async {
+            let f = self.hub.video.latest()?;
+            ensure!(
+                !p.fresh.unwrap_or(false) || f.at.elapsed().as_millis() <= 1500,
+                "no recent frame"
+            );
+            self.picture(f, p.max_side, Value::Null).await
+        }
+        .await;
+        self.finish("screenshot", start, result)
+    }
+
+    #[tool(
+        description = "Tap mapped x,y once. Set observe=true for a screenshot. For the first visible result, supply observe_region=[x,y,width,height] in portrait points around the expected change, away from the pointer. Check changed and the JPEG. Do not repeat if observation fails."
+    )]
+    async fn tap(&self, Parameters(p): Parameters<Tap>) -> Reply {
+        self.action(
+            "tap",
+            json!({"x":p.x,"y":p.y}),
+            p.observe.unwrap_or(p.observe_region.is_some()),
+            p.observe_region,
+        )
+        .await
+    }
+
+    #[tool(description = "Move the pointer to x,y without clicking.")]
+    async fn move_to(&self, Parameters(p): Parameters<Point>) -> Reply {
+        self.action("move_to", json!(p), false, None).await
+    }
+
+    #[tool(description = "Press at x,y for ms milliseconds (default 800).")]
+    async fn long_press(&self, Parameters(p): Parameters<Hold>) -> Reply {
+        self.action("long_press", json!(p), false, None).await
+    }
+
+    #[tool(description = "Drag from x1,y1 to x2,y2. Optional duration_ms.")]
+    async fn swipe(&self, Parameters(p): Parameters<Swipe>) -> Reply {
+        self.action("swipe", json!(p), false, None).await
+    }
+
+    #[tool(description = "Scroll wheel steps. Positive dy scrolls down.")]
+    async fn scroll(&self, Parameters(p): Parameters<Scroll>) -> Reply {
+        self.action("scroll", json!(p), false, None).await
+    }
+
+    #[tool(
+        name = "type",
+        description = "Type ASCII text on the English keyboard. Tab and newline are supported."
+    )]
+    async fn type_text(&self, Parameters(p): Parameters<TypeText>) -> Reply {
+        self.action("type", json!(p), false, None).await
+    }
+
+    #[tool(
+        description = "Send a key or combination such as enter, esc, backspace, ctrl+space or cmd+h."
+    )]
+    async fn key(&self, Parameters(p): Parameters<Key>) -> Reply {
+        self.action("key", json!(p), false, None).await
+    }
+
+    #[tool(description = "Go to the iPhone Home Screen.")]
+    async fn home_screen(&self) -> Reply {
+        self.action("home_screen", json!({}), false, None).await
+    }
+
+    #[tool(
+        description = "Park pointer at the top left to restore a known origin without clicking."
+    )]
+    async fn pointer_home(&self) -> Reply {
+        self.action("pointer_home", json!({}), false, None).await
+    }
+
+    #[tool(
+        description = "Wait for a visible screen change from now. timeout_ms 1..15000, settle_ms defaults to 120."
+    )]
+    async fn wait_change(&self, Parameters(p): Parameters<Watch>) -> Reply {
+        self.watch(p, false).await
+    }
+
+    #[tool(
+        description = "Wait for a visible change from now and return the resulting JPEG even on timeout."
+    )]
+    async fn observe_change(&self, Parameters(p): Parameters<Watch>) -> Reply {
+        self.watch(p, true).await
+    }
+
+    #[tool(description = "Block new HID actions until manually resumed in the LumaPort window.")]
+    async fn safety_hold(&self) -> Reply {
+        self.hub.control.set_paused(true);
+        self.finish(
+            "safety_hold",
+            Instant::now(),
+            Ok(success(json!({"paused":true}))),
+        )
+    }
+
+    #[tool(description = "Check if phone input is paused.")]
+    async fn safety_status(&self) -> Reply {
+        self.finish(
+            "safety_status",
+            Instant::now(),
+            Ok(success(json!({"paused":self.hub.control.paused()}))),
+        )
+    }
+}
+
+#[tool_handler(router=self.tool_router)]
+impl ServerHandler for Phone {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("lumaport",env!("CARGO_PKG_VERSION")))
+            .with_instructions("Controls a real iPhone. Inspect screenshot before acting. Map image_content_xywh to mapping_wh from the top left, using portrait coordinates. Send one action at a time. Check the result before continuing. Avoid retries after ambiguous device errors. Use tap with observe=true to see the result in one request. Pausing blocks new inputs until a person resumes in LumaPort.")
+    }
+}

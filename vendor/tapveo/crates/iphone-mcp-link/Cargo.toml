@@ -1,0 +1,14 @@
+[package]
+name = "iphone-mcp-link"
+description = "Line-protocol client for the iphone-mcp ESP32-S3 firmware (USB CDC serial and authenticated Wi-Fi TCP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serialport.workspace = true
+thiserror.workspace = true
+log.workspace = true
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"

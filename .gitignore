@@ -1,0 +1,13 @@
+/target/
+/dist/
+/vendor/tapveo/target/
+/vendor/tapveo/Cargo.lock
+__pycache__/
+.DS_Store
+/firmware/*.bin
+.env
+.env.*
+*.log
+/.config/
+/.idea/
+/.vscode/

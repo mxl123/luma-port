@@ -1,0 +1,61 @@
+# 从 Rust 源码构建 LumaPort
+
+需要 Rust 1.95 或更新版本、C++ 编译工具链和 Python 3.9+。当前锁文件在 Rust 1.100.1 上验证。建议在 x86-64 上安装 NASM 以启用 OpenH264 的汇编优化。准备固件和打包只用 Python 标准库。运行应用无需 Python，构建桌面应用无需 ESP-IDF。
+
+## 首次构建前
+
+在仓库根目录运行以下命令，macOS 上将 `python` 换成 `python3`。执行 Cargo 构建、Clippy 或测试前均需先准备固件。
+
+```sh
+python scripts/fetch_firmware.py
+```
+
+脚本从 [Tapveo v0.4.1](https://github.com/tapveo/core/releases/tag/v0.4.1) 获取 XIAO ESP32-S3 合并镜像，核对[文件长度与 SHA-256](board.md)，将结果保存到 `firmware/`。构建时把它嵌入程序，运行时可离线刷写。这一步不会访问或写入控制板。
+
+如果已有上游原始文件，可离线运行 `python scripts/fetch_firmware.py --from-file <镜像路径>`。目标文件已存在时，脚本只做校验。校验不通过时请先核对来源，把错误文件移出 `firmware/` 后重试。
+
+## 验证
+
+在源码根目录运行以下命令。默认测试使用模拟控制板、合成画面和本机临时监听端口，不会修改实体设备。物理设备测试与性能测量见 [MCP 文档](mcp.md)。
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --release
+cargo test --manifest-path vendor/tapveo/Cargo.toml --workspace
+```
+
+## Windows x64
+
+安装 Visual Studio 的 C++ 桌面开发工具和 Windows SDK，使用 Rust MSVC 工具链。也可使用 `stable-x86_64-pc-windows-gnu` 与 MSYS2 MINGW64，确保同一前缀下的 `g++`、`ar`、`windres` 在 PATH。GNU 构建脚本优先使用静态的 C++ 和 winpthread 库。Windows 构建会编译 `src/receiver/mf.cpp`，需要包含 Media Foundation 头文件和导入库的工具链。0.1.1 的真机测试使用 GNU 工具链和 Media Foundation，编译前设置了 `OPENH264_NO_ASM=1`，仅影响备用解码器。
+
+```powershell
+cargo build --release --locked
+New-Item -ItemType Directory -Force dist | Out-Null
+python scripts/notices.py dist/THIRD_PARTY.txt --target x86_64-pc-windows-msvc
+python scripts/package.py windows
+pwsh -File scripts/smoke.ps1 -Exe target/release/lumaport.exe
+```
+
+使用 GNU 时，将清单命令中的目标改为 `x86_64-pc-windows-gnu`，并追加 `--mingw <MINGW64安装目录>`。冒烟测试会尝试在本机启动打包后的程序、确认 MCP 和接收器监听、列出工具并正常退出。请先关闭其他 LumaPort 实例及占用 47100 的旧接收器。设置了 `CARGO_TARGET_DIR` 时，相应替换测试程序路径。
+
+## macOS 通用包
+
+在装有 Xcode 命令行工具和 Rust 的 Mac 上运行。程序仅依赖系统框架。脚本生成带高分屏图标和本地网络用途说明的应用包，使用本机临时签名，再写入带执行权限的 ZIP。
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+export MACOSX_DEPLOYMENT_TARGET=12.0
+cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+mkdir -p dist
+python3 scripts/notices.py dist/THIRD_PARTY.txt --target aarch64-apple-darwin --target x86_64-apple-darwin
+python3 scripts/package.py macos
+```
+
+构建产物位于 `dist/`。也可以指定 `--target` 指向已编译两个架构的 Cargo 输出根目录，`--rcodesign` 指向第三方签名工具。0.1.1 的 macOS 通用包在 Windows 主机上交叉编译，使用 `rcodesign` 临时签名。已核对两个架构的依赖、程序页、Info.plist 和图标摘要。尚未在 Mac 上验证启动、网络权限弹窗、蓝牙和 USB。
+
+## 本机验收
+
+使用包内或自行构建的程序。确认投屏名称、画面方向和配对提示，检查镜像断开后截图返回错误。用一个无敏感内容的测试页面，对同一位置依次运行 `move_to`、`screenshot`、`tap`。在一个客户端暂停后，另一客户端的输入应被拒绝。刷写和配网需要真实硬件，分别参考[操作说明](board.md)。
+
+桌面应用的依赖由 `Cargo.lock` 固定。[第三方声明脚本](../scripts/notices.py)离线读取 Cargo 缓存，若缺少包请先对相关目标执行 `cargo fetch --locked --target <目标>`。上游源码、许可和组件替换方式见[第三方说明](../THIRD_PARTY.md)。

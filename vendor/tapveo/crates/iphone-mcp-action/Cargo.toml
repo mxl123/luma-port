@@ -1,0 +1,19 @@
+[package]
+name = "iphone-mcp-action"
+description = "The single action API (tap/swipe/type/key/home/screenshot/screen_info) used by CLI, MCP and tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+iphone-mcp-link.workspace = true
+iphone-mcp-motion.workspace = true
+iphone-mcp-vision.workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true

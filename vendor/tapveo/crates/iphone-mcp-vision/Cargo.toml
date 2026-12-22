@@ -1,0 +1,12 @@
+[package]
+name = "iphone-mcp-vision"
+description = "Frame sources (files, MJPEG streams from UxPlay/GStreamer) and AssistiveTouch cursor detection, pure Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+log.workspace = true
+serde.workspace = true

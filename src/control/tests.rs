@@ -1,0 +1,288 @@
+//! No real serial port, network board, phone or user profile is touched.
+use super::*;
+use image::{Rgb, RgbImage};
+use iphone_mcp_link::mock::MockTransport;
+use iphone_mcp_motion::{MotionConfig, Screen};
+use std::{fs, time::SystemTime};
+
+#[derive(Default, Clone)]
+struct Rig {
+    lines: Arc<Mutex<Vec<String>>>,
+    position: Arc<Mutex<(i32, i32)>>,
+}
+
+impl Rig {
+    fn connect(
+        &self,
+        controller: &Control,
+        hook: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<Value> {
+        let hook = Arc::new(hook);
+        let fake = self.clone();
+        controller.connect_with(
+            || {
+                Ok(Client::new(move || {
+                    let (rig, hook) = (fake.clone(), hook.clone());
+                    Ok(Box::new(MockTransport::new(move |line| {
+                        rig.lines.lock().unwrap().push(line.to_string());
+                        hook(line);
+                        if line == "status" {
+                            return vec![
+                                "# ble secured".into(),
+                                "ok route=ble ble=secured interval_ms=auto(15)".into(),
+                            ];
+                        }
+                        if let Some(movement) = line.strip_prefix("move ") {
+                            let (x, y) = movement.split_once(' ').unwrap();
+                            let mut p = rig.position.lock().unwrap();
+                            p.0 += x.parse::<i32>().unwrap();
+                            p.1 += y.parse::<i32>().unwrap();
+                        }
+                        vec!["ok".into()]
+                    })))
+                }))
+            },
+            430,
+            932,
+        )
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with(prefix))
+            .count()
+    }
+}
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static ID: AtomicU64 = AtomicU64::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "lumaport-control-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, SeqCst)
+        )))
+    }
+    fn dir(&self) -> PathBuf {
+        self.0.join("lumaport")
+    }
+
+    fn controller(&self) -> Control {
+        Control::new(self.dir(), || bail!("no video"))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for dir in [self.dir(), self.0.join("iphone-mcp")] {
+            for filename in ["motion.toml", "config.toml"] {
+                let _ = fs::remove_file(dir.join(filename));
+            }
+            let _ = fs::remove_dir(dir);
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[test]
+fn imports_only_compatible_motion_and_ring() -> Result<()> {
+    let f = Fixture::new();
+    let old = f.0.join("iphone-mcp");
+    let profile = MotionConfig {
+        screen: Screen { w: 414.0, h: 736.0 },
+        calibrated: true,
+        ..Default::default()
+    };
+    iphone_mcp_action::config::save_motion(&old, &profile)?;
+    let legacy = "[link]\ntoken='do-not-copy'\n[vision.detector.ring]\nouter_diameter_pt=29.0\nthickness_pt=5.0";
+    fs::write(old.join("config.toml"), legacy)?;
+    assert_eq!(default_size(&f.dir()), (414, 736));
+    assert!(!profile::load(&f.dir(), 430, 932)?.1.calibrated);
+    let (cfg, motion) = profile::load(&f.dir(), 414, 736)?;
+    assert!(motion.calibrated);
+    assert_eq!(cfg.vision.detector.ring.unwrap().outer_diameter_pt, 29.0);
+    assert!(cfg.link.token.is_none());
+    assert!(!f.dir().join("config.toml").exists());
+    assert_eq!(fs::read_to_string(old.join("config.toml"))?, legacy);
+    assert_eq!(MotionConfig::load(&f.dir().join("motion.toml"))?, profile);
+    Ok(())
+}
+
+#[test]
+fn checked_mode_never_taps_without_mirror_and_bad_arguments_do_not_reach_board() -> Result<()> {
+    let f = Fixture::new();
+    let c = f.controller();
+    let rig = Rig::default();
+    assert!(c.call("status", &json!({})).is_err());
+    let status = rig.connect(&c, |_| {})?;
+    assert_eq!(status["route"], "ble");
+    assert_eq!(status["fast"], false);
+    for (tool, args) in [
+        ("tap", json!({"x":200,"y":400})),
+        ("swipe", json!({"x1":1,"y1":2,"x2":3,"y2":4})),
+        ("key", json!({"combo":"enter\nreboot"})),
+        ("type", json!({"text":"中文"})),
+        ("scroll", json!({"dy":101})),
+        ("scroll", json!({"dy":1,"bad":true})),
+        ("raw", json!({"line":"reboot"})),
+    ] {
+        assert!(c.call(tool, &args).is_err());
+    }
+    assert_eq!(rig.lines.lock().unwrap().len(), 1);
+    c.set_paused(true);
+    assert_eq!(c.call("status", &json!({}))?["paused"], true);
+    assert!(c.call("key", &json!({"combo":"enter"})).is_err());
+    c.set_paused(false);
+    c.call("type", &json!({"text":"hello\t!"}))?;
+    assert_eq!(rig.count("type hello\\t!"), 1);
+    c.call("key", &json!({"combo":"cmd+space"}))?;
+    c.call("home_screen", &json!({}))?;
+    c.call("scroll", &json!({"dy":2}))?;
+    assert_eq!(rig.count("consumer home"), 1);
+    assert_eq!(rig.count("key cmd+space"), 1);
+    assert_eq!(rig.count("scroll 2 0"), 1);
+    c.disconnect()?;
+    assert!(c.call("status", &json!({})).is_err());
+    Ok(())
+}
+
+#[test]
+fn fast_mode_reuses_position_and_drops_it_on_pause() -> Result<()> {
+    let f = Fixture::new();
+    let c = f.controller();
+    let rig = Rig::default();
+    c.set_fast(true)?;
+    rig.connect(&c, |_| {})?;
+    let point = json!({"x":200.0,"y":400.0});
+    assert_eq!(c.call("tap", &point)?["mode"], "open_loop");
+    c.call("tap", &point)?;
+    c.call("long_press", &json!({"x":201,"y":398,"ms":500}))?;
+    assert_eq!(rig.count("home"), 1);
+    assert_eq!(rig.count("click left 500"), 1);
+    c.set_paused(true);
+    c.set_paused(false);
+    c.call("move_to", &point)?;
+    assert_eq!(rig.count("home"), 2);
+    c.set_fast(false)?;
+    assert!(c.call("tap", &point).is_err());
+    assert_eq!(rig.count("click"), 3);
+    Ok(())
+}
+
+#[test]
+fn pause_resume_during_move_cancels_press_and_other_clients_cannot_queue() -> Result<()> {
+    let f = Fixture::new();
+    let c = f.controller();
+    let rig = Rig::default();
+    c.set_fast(true)?;
+    let peer = c.clone();
+    rig.connect(&c, move |line| {
+        if line.starts_with("move ") {
+            assert!(peer
+                .call("home_screen", &json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("busy"));
+            peer.set_paused(true);
+            peer.set_paused(false);
+        }
+    })?;
+    assert!(c.call("tap", &json!({"x":70,"y":100})).is_err());
+    assert_eq!(rig.count("click"), 0);
+    assert_eq!(rig.count("consumer"), 0);
+    c.disconnect()?;
+    Ok(())
+}
+
+#[test]
+fn pause_in_swipe_always_releases_mouse_button() -> Result<()> {
+    let f = Fixture::new();
+    let c = f.controller();
+    let rig = Rig::default();
+    c.set_fast(true)?;
+    let peer = c.clone();
+    rig.connect(&c, move |line| {
+        if line == "press left" {
+            peer.set_paused(true);
+        }
+    })?;
+    assert!(c
+        .call("swipe", &json!({"x1":200,"y1":500,"x2":200,"y2":350}))
+        .is_err());
+    assert_eq!(rig.count("press left"), 1);
+    assert_eq!(rig.count("release left"), 1);
+    c.disconnect()?;
+    Ok(())
+}
+
+fn ring(x: i32, y: i32) -> Arc<RgbImage> {
+    let mut img = RgbImage::new(430, 932);
+    for px in x - 21..=x + 21 {
+        for py in y - 21..=y + 21 {
+            if (18 * 18..=21 * 21).contains(&((px - x).pow(2) + (py - y).pow(2))) {
+                img.put_pixel(px as u32, py as u32, Rgb([210, 20, 20]));
+            }
+        }
+    }
+    Arc::new(img)
+}
+
+#[test]
+fn real_ring_detector_follows_simulated_hid_and_fast_path_uses_calibrated_steps() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    *rig.position.lock().unwrap() = (100, 200);
+    let phone = rig.clone();
+    let seq = AtomicU64::new(0);
+    let c = Control::new(f.dir(), move || {
+        let (x, y) = *phone.position.lock().unwrap();
+        Ok((ring(x, y), SystemTime::now(), seq.fetch_add(1, SeqCst), 1))
+    });
+    let profile = MotionConfig {
+        calibrated: true,
+        ..Default::default()
+    };
+    iphone_mcp_action::config::save_motion(&f.dir(), &profile)?;
+    rig.connect(&c, |_| {})?;
+    let first = c.call("tap", &json!({"x":200,"y":400}))?;
+    assert_eq!(first["mode"], "closed_loop");
+    assert!(first["error_pt"].as_f64().unwrap() < 3.);
+    let second = c.call("tap", &json!({"x":230,"y":435}))?;
+    assert_eq!(second["timing"]["reused_pointer"], true);
+    c.set_fast(true)?;
+    c.call("tap", &json!({"x":250,"y":600}))?;
+    assert_eq!(rig.count("home"), 0);
+    assert_eq!(rig.count("click"), 3);
+    assert!(rig.count("pace 40") >= 2);
+    Ok(())
+}
+
+#[test]
+fn stream_change_and_stale_frames_are_rejected_before_press() -> Result<()> {
+    let image = ring(150, 300);
+    let generation = Arc::new(AtomicU64::new(1));
+    let source = generation.clone();
+    let guard = Guard::new(
+        Arc::new(move || {
+            Ok((
+                image.clone(),
+                SystemTime::UNIX_EPOCH,
+                2,
+                source.load(SeqCst),
+            ))
+        }),
+        Arc::default(),
+    );
+    guard.begin_frames(true, Screen::default())?;
+    assert!(guard.before_send("click left 45").is_err());
+    generation.store(2, SeqCst);
+    assert!(frames::source(guard.clone()).latest().is_err());
+    assert!(guard.before_send("press left").is_err());
+    assert!(guard.before_send("release left").is_ok());
+    Ok(())
+}
