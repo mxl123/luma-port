@@ -1,142 +1,78 @@
 use super::*;
 use crate::video::Frame as VideoFrame;
 
-const NIGHT: Color32 = Color32::from_rgb(13, 32, 48);
-const FADE: Color32 = Color32::from_rgb(164, 189, 204);
-const CHROME: Color32 = Color32::from_rgb(29, 55, 73);
-const LINE: Color32 = Color32::from_rgb(44, 70, 88);
-
-fn label(p: &Painter, at: Pos2, align: Align2, text: impl ToString, size: f32, col: Color32) {
-    p.text(at, align, text, FontId::proportional(size), col);
+fn mirroring_symbol(p: &Painter, center: Pos2, c: Palette) {
+    let screen = vec2(60., 42.);
+    let offset = vec2(10., 8.);
+    let back = Rect::from_center_size(center - offset, screen);
+    let front = Rect::from_center_size(center + offset, screen);
+    p.rect_stroke(
+        back,
+        9,
+        Stroke::new(4_f32, c.accent.gamma_multiply(0.48)),
+        StrokeKind::Inside,
+    );
+    p.rect_filled(front.expand(4.), 13, c.canvas);
+    p.rect_stroke(front, 9, Stroke::new(4_f32, c.accent), StrokeKind::Inside);
 }
 
-fn art(p: &Painter, c: Pos2) {
-    for i in (1..=10).rev() {
-        let t = i as u8;
-        p.circle_filled(
-            c,
-            12. * i as f32,
-            Color32::from_rgb(13, 32 + (10 - t) * 4, 48 + (10 - t) * 3),
-        );
+fn tool(ui: &mut Ui, label: &str, color: Color32) -> Response {
+    ui.add(Button::new(RichText::new(label).color(color)).frame_when_inactive(false))
+}
+
+fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
+    let (action, color) = if paused {
+        ("恢复操控", c.accent)
+    } else {
+        ("暂停操控", c.text)
+    };
+    let id = Id::new("play-pause");
+    let button = Button::new((
+        Atom::custom(id, Vec2::splat(13.)),
+        RichText::new(action).color(color),
+    ))
+    .frame_when_inactive(false)
+    .atom_ui(ui);
+    if let Some(icon) = button.rect(id) {
+        let center = icon.center();
+        if paused {
+            ui.painter().add(Shape::convex_polygon(
+                vec![
+                    center + vec2(-4., -6.),
+                    center + vec2(6., 0.),
+                    center + vec2(-4., 6.),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        } else {
+            for x in [-3., 3.] {
+                ui.painter().rect_filled(
+                    Rect::from_center_size(center + vec2(x, 0.), vec2(3.5, 12.)),
+                    1,
+                    color,
+                );
+            }
+        }
     }
-    for r in [75., 105.] {
-        p.circle_stroke(c, r, Stroke::new(1_f32, Color32::from_rgb(30, 69, 84)));
-    }
-    for (x, y, col) in [
-        (-83., -33., MINT),
-        (64., -68., AMBER),
-        (85., 36., MINT),
-        (-55., 65., FADE),
-    ] {
-        let pt = c + vec2(x, y);
-        p.line_segment(
-            [pt - vec2(3., 0.), pt + vec2(3., 0.)],
-            Stroke::new(1.4_f32, col),
-        );
-        p.line_segment(
-            [pt - vec2(0., 3.), pt + vec2(0., 3.)],
-            Stroke::new(1.4_f32, col),
-        );
-    }
-    let monitor = Rect::from_center_size(c + vec2(10., -9.), vec2(100., 71.));
-    p.rect(
-        monitor,
-        10,
-        NIGHT,
-        Stroke::new(3_f32, MINT),
-        StrokeKind::Inside,
-    );
-    p.rect_filled(monitor.shrink(7.), 6, CHROME);
-    p.line_segment(
-        [c + vec2(9., 26.), c + vec2(9., 36.)],
-        Stroke::new(3_f32, MINT),
-    );
-    p.line_segment(
-        [c + vec2(-9., 36.), c + vec2(27., 36.)],
-        Stroke::new(3_f32, MINT),
-    );
-    let phone = Rect::from_center_size(c + vec2(-35., 11.), vec2(46., 83.));
-    p.rect_filled(phone.expand(5.), 14, NIGHT);
-    p.rect(
-        phone,
-        10,
-        NIGHT,
-        Stroke::new(3_f32, WHITE),
-        StrokeKind::Inside,
-    );
-    p.rect_filled(
-        Rect::from_center_size(c + vec2(-35., -22.), vec2(14., 4.)),
-        2,
-        WHITE,
-    );
-    p.rect_filled(
-        Rect::from_center_size(c + vec2(-35., 44.), vec2(16., 2.)),
-        1,
-        FADE,
-    );
-    for r in [11., 20., 29.] {
-        let points = (0..=24)
-            .map(|i| {
-                let a = std::f32::consts::FRAC_PI_2 * i as f32 / 24.;
-                c + vec2(2. + r * a.cos(), 11. - r * a.sin())
-            })
-            .collect::<Vec<_>>();
-        p.add(Shape::line(points, Stroke::new(3_f32, AMBER)));
-    }
-    p.circle_filled(c + vec2(2., 11.), 3., AMBER);
+    button
+        .response
+        .on_hover_text("Esc 暂停新的手机输入，仍可查看画面")
 }
 
 impl Desktop {
     pub(super) fn stage(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
-        let p = ui.painter_at(area);
-        p.rect_filled(area, 16, NIGHT);
-        let view = area.shrink2(vec2(12., 62.));
         let (frame, waiting) = self.hub.video.preview();
         let pending = frame.as_ref().filter(|_| waiting).map(|f| f.epoch);
         let live = frame.is_some();
         let paused = self.hub.control.paused();
-        let top = area.left_top() + vec2(24., 29.);
-        p.circle_filled(
-            top,
-            4.,
-            if live {
-                MINT
-            } else if self.stop.is_some() {
-                AMBER
-            } else {
-                FADE
-            },
-        );
-        label(
-            &p,
-            top + vec2(13., 0.),
-            Align2::LEFT_CENTER,
-            format!("AirPlay    /    {}", self.air),
-            14.,
-            WHITE,
-        );
-        let focus = Rect::from_center_size(area.right_top() + vec2(-57., 29.), vec2(78., 31.));
-        let zoom = ui
-            .interact(focus, ui.id().with("focus"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        p.rect_filled(focus, 7, if zoom.hovered() { LINE } else { CHROME });
-        label(
-            &p,
-            focus.center(),
-            Align2::CENTER_CENTER,
-            if self.focus {
-                "显示面板"
-            } else {
-                "专注模式"
-            },
-            13.,
-            WHITE,
-        );
-        if zoom.clicked() {
-            self.focus = !self.focus;
-        }
-        if let Some(f) = frame {
+        let c = if live { DARK } else { colors(ui) };
+        let view = area.shrink2(vec2(0., 56.));
+        let p = ui.painter_at(area);
+
+        if let Some(f) = &frame {
+            p.rect_filled(area, 0, Color32::BLACK);
             let dims = f.rgb.dimensions();
             if self.seq != f.seq {
                 let img = ColorImage::from_rgb([dims.0 as usize, dims.1 as usize], f.rgb.as_raw());
@@ -156,234 +92,202 @@ impl Desktop {
                     tex.id(),
                     image,
                     Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                    WHITE,
-                );
-            }
-            if view.width() > 475. {
-                let fps = if f.at.elapsed().as_secs() > 1 {
-                    0.
-                } else {
-                    f.fps
-                };
-                label(
-                    &p,
-                    focus.left_center() - vec2(16., 0.),
-                    Align2::RIGHT_CENTER,
-                    format!("{} × {}    {:.0} fps", dims.0, dims.1, fps),
-                    13.,
-                    FADE,
+                    Color32::WHITE,
                 );
             }
             if waiting || paused || self.device.is_none() || self.task.is_some() {
                 self.pointer_down = None;
             } else {
-                self.gesture(ui, &f, image);
+                self.gesture(ui, f, image);
             }
         } else {
             self.pointer_down = None;
             self.preview = None;
-            let center = view.center();
-            for x in -20i32..=20 {
-                for y in -18i32..=18 {
-                    let q = center + vec2(x as f32 * 24., y as f32 * 24.);
-                    if view.shrink(6.).contains(q) && (x.abs() > 8 || y.abs() > 7) {
-                        p.circle_filled(q, 0.9, Color32::from_rgb(31, 54, 69));
+            self.empty_stage(ui, view, c);
+        }
+
+        if live {
+            // A black video surround needs light toolbar controls in both appearances.
+            ui.set_style(ui.ctx().style_of(Theme::Dark));
+        }
+        let controls = area.shrink2(vec2(14., INSET as f32));
+        let top = Rect::from_min_size(controls.min, vec2(controls.width(), ROW_HEIGHT));
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(top)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                if pause_button(ui, paused, c).clicked() {
+                    self.hub.control.set_paused(!paused);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let help = if self.focus {
+                        "显示面板"
+                    } else {
+                        "隐藏面板"
+                    };
+                    let response = ui.add(
+                        Button::new("")
+                            .min_size(vec2(34., 30.))
+                            .frame_when_inactive(false),
+                    );
+                    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, help));
+                    let icon = Rect::from_center_size(response.rect.center(), vec2(19., 15.));
+                    let stroke = Stroke::new(1.5_f32, c.text);
+                    p.rect_stroke(icon, 3, stroke, StrokeKind::Middle);
+                    p.vline(icon.right() - 6., icon.y_range(), stroke);
+                    if response.on_hover_text(help).clicked() {
+                        self.focus = !self.focus;
+                    }
+                });
+            },
+        );
+        let bottom = top.translate(vec2(0., controls.height() - top.height()));
+        ui.scope_builder(
+            UiBuilder::new()
+                // A click begun on an old session must never approve a new one.
+                .id_salt(("receiver", pending))
+                .max_rect(bottom)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                if let Some(epoch) = pending {
+                    let confirm =
+                        Button::new(RichText::new("确认本次投屏").color(Color32::WHITE)).fill(BLUE);
+                    if ui
+                        .add(confirm)
+                        .on_hover_text("核对手机画面后，允许 MCP 读取并操控本次投屏")
+                        .clicked()
+                        && self.hub.video.confirm(epoch)
+                    {
+                        self.air = "正在投屏".into();
+                    }
+                    ui.colored_label(c.secondary, "允许 MCP 截图和操控");
+                } else if let Some(f) = frame {
+                    let fps = if f.at.elapsed().as_secs() > 1 {
+                        0.
+                    } else {
+                        f.fps
+                    };
+                    ui.add_space(8.);
+                    dot(ui, c.online);
+                    let detail =
+                        format!("{} × {}    {:.0} fps", f.rgb.width(), f.rgb.height(), fps);
+                    ui.colored_label(c.secondary, detail)
+                        .on_hover_text(if self.device.is_some() {
+                            "在画面中单击、长按或拖动"
+                        } else {
+                            "连接控制板后即可操作"
+                        });
+                } else if self.stop.is_some() && !self.compatibility {
+                    let label = if self.pin_visible {
+                        format!("配对码   {}    隐藏", self.prefs.pin)
+                    } else {
+                        "显示配对码".to_owned()
+                    };
+                    if tool(ui, &label, c.accent)
+                        .on_hover_text("在 iPhone 提示时输入，仅在可信局域网内使用")
+                        .clicked()
+                    {
+                        self.pin_visible = !self.pin_visible;
                     }
                 }
-            }
-            let running = self.stop.is_some();
-            if view.height() > 315. {
-                art(&p, center - vec2(0., 63.));
-            }
-            let y = if view.height() > 315. { 59. } else { 0. };
-            let a = center + vec2(0., y);
-            label(
-                &p,
-                a,
-                Align2::CENTER_CENTER,
-                if running {
-                    "将 iPhone 投到这里"
-                } else {
-                    "接收器已停止"
-                },
-                23.,
-                WHITE,
-            );
-            if running {
-                label(
-                    &p,
-                    a + vec2(0., 42.),
-                    Align2::CENTER_CENTER,
-                    if self.compatibility {
-                        "免配对码，仅限可信局域网，每次连接需在此确认"
-                    } else {
-                        "连接同一个 Wi-Fi，打开 iPhone 控制中心"
-                    },
-                    14.,
-                    FADE,
-                );
-                label(
-                    &p,
-                    a + vec2(0., 69.),
-                    Align2::CENTER_CENTER,
-                    if self.compatibility {
-                        "轻点「屏幕镜像」，选择 LumaPort Link"
-                    } else {
-                        "轻点「屏幕镜像」，选择 LumaPort"
-                    },
-                    15.,
-                    MINT,
-                );
-            } else {
-                label(
-                    &p,
-                    a + vec2(0., 43.),
-                    Align2::CENTER_CENTER,
-                    "开启接收器后即可使用屏幕镜像",
-                    14.,
-                    FADE,
-                );
-            }
-        }
-        let y = area.bottom() - 31.;
-        let w = area.width();
-        p.hline(
-            area.x_range().shrink(20.),
-            y - 27.,
-            Stroke::new(1_f32, LINE),
-        );
-        let left = pos2(area.left() + 20., y);
-        if let Some(epoch) = pending {
-            let rect = Rect::from_center_size(left + vec2(65., 0.), vec2(130., 32.));
-            let approve = ui
-                .interact(rect, ui.id().with(("confirm", epoch)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("核对手机画面后，允许 MCP 读取并操控本次投屏");
-            p.rect_filled(rect, 7, MINT);
-            label(
-                &p,
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "确认本次投屏",
-                14.,
-                NIGHT,
-            );
-            label(
-                &p,
-                left + vec2(143., 0.),
-                Align2::LEFT_CENTER,
-                "将开放 MCP",
-                13.,
-                FADE,
-            );
-            if approve.clicked() && self.hub.video.confirm(epoch) {
-                self.air = "正在投屏".into();
-            }
-        } else if live {
-            let tip = if paused {
-                "操控已暂停"
-            } else if self.device.is_none() {
-                "连接控制板后即可操作"
-            } else {
-                "单击轻点   ·   按住长按   ·   拖动滑动"
-            };
-            label(
-                &p,
-                left,
-                Align2::LEFT_CENTER,
-                tip,
-                13.,
-                if paused { AMBER } else { FADE },
-            );
-        } else if self.stop.is_some() && !self.compatibility {
-            let rect = Rect::from_center_size(left + vec2(77., 0.), vec2(164., 31.));
-            let response = ui
-                .interact(rect, ui.id().with("pin"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("手机提示时输入。仅在可信局域网内使用。");
-            let key = if self.pin_visible {
-                format!("配对码   {}    隐藏", self.prefs.pin)
-            } else {
-                "配对码   • • • •    显示".into()
-            };
-            label(
-                &p,
-                left,
-                Align2::LEFT_CENTER,
-                key,
-                14.,
-                if response.hovered() { MINT } else { WHITE },
-            );
-            if response.clicked() {
-                self.pin_visible = !self.pin_visible;
-            }
-        } else if self.stop.is_some() {
-            label(
-                &p,
-                left,
-                Align2::LEFT_CENTER,
-                "兼容模式  ·  免配对码",
-                14.,
-                AMBER,
-            );
-        }
-        if !live && self.stop.is_some() {
-            let rect = Rect::from_center_size(pos2(area.right() - 174., y), vec2(104., 31.));
-            let switch = ui.interact(rect, ui.id().with("mirror_mode"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if self.compatibility { "恢复手机输入配对码的接收方式" } else {
-                    "输入配对码后仍无法连接时使用。局域网设备可直接投屏到本机，每次需确认后才会开放 MCP 画面和操控。"
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.receiver_controls(ui, live, c);
                 });
-            p.rect_filled(rect, 7, CHROME);
-            label(
-                &p,
-                rect.center(),
+            },
+        );
+    }
+
+    fn empty_stage(&mut self, ui: &mut Ui, view: Rect, c: Palette) {
+        let p = ui.painter_at(view);
+        let center = view.center();
+        let running = self.stop.is_some();
+        let closing = self.air == "关闭中";
+        let title = if running {
+            if self.compatibility {
+                "LumaPort Link"
+            } else {
+                "LumaPort"
+            }
+        } else if closing {
+            "正在停止接收"
+        } else {
+            "已停止接收"
+        };
+        mirroring_symbol(&p, center - vec2(0., 54.), c);
+        p.text(
+            center + vec2(0., 14.),
+            Align2::CENTER_CENTER,
+            title,
+            heading(26.),
+            c.text,
+        );
+        if running {
+            let hint = match self.air.as_str() {
+                "等待投屏" => "在 iPhone 的「屏幕镜像」中选择此设备",
+                status => status,
+            };
+            p.text(
+                center + vec2(0., 49.),
                 Align2::CENTER_CENTER,
-                if self.compatibility {
-                    "切回配对码"
-                } else {
-                    "兼容投屏"
-                },
-                14.,
-                MINT,
+                hint,
+                FontId::proportional(14.),
+                c.secondary,
             );
-            if switch.clicked() {
-                if let Some(stop) = self.stop.take() {
-                    self.pin_visible = false;
-                    self.compatibility = !self.compatibility;
-                    self.restart_air = true;
-                    self.air = "关闭中".into();
-                    self.error = None;
-                    let _ = stop.send(());
-                }
+            if self.compatibility {
+                p.text(
+                    center + vec2(0., 74.),
+                    Align2::CENTER_CENTER,
+                    "免配对码，仅限可信局域网，每次投屏需确认",
+                    FontId::proportional(13.),
+                    c.secondary,
+                );
+            }
+        } else if !closing {
+            let rect = Rect::from_center_size(center + vec2(0., 65.), vec2(108., 34.));
+            if ui
+                .place(
+                    rect,
+                    Button::new(RichText::new("开启接收").color(Color32::WHITE)).fill(BLUE),
+                )
+                .clicked()
+            {
+                self.start_air(ui.ctx());
             }
         }
-        let r = Rect::from_center_size(pos2(left.x + w - 89., y), vec2(96., 31.));
-        let response = ui
-            .interact(r, ui.id().with("air"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if response.hovered() {
-            p.rect_filled(r, 8, CHROME);
+    }
+
+    fn receiver_controls(&mut self, ui: &mut Ui, live: bool, c: Palette) {
+        if self.stop.is_none() {
+            return;
         }
-        label(
-            &p,
-            r.center(),
-            Align2::CENTER_CENTER,
-            if self.stop.is_some() {
-                "停止接收"
+        let stop = tool(ui, "停止接收", c.text).clicked();
+        let switch = if live {
+            false
+        } else {
+            let (line, _) = ui.allocate_exact_size(vec2(1., 14.), Sense::hover());
+            ui.painter()
+                .vline(line.center().x, line.y_range(), Stroke::new(1_f32, c.line));
+            let (action, help) = if self.compatibility {
+                ("切回配对码", "恢复配对码验证")
             } else {
-                "开启接收"
-            },
-            14.,
-            MINT,
-        );
-        if response.clicked() {
+                (
+                    "兼容投屏",
+                    "局域网设备可免配对码投屏。每次需确认后才允许 MCP 截图和操控。",
+                )
+            };
+            tool(ui, action, c.text).on_hover_text(help).clicked()
+        };
+        if stop || switch {
+            self.pin_visible = false;
+            if switch {
+                self.compatibility = !self.compatibility;
+                self.restart_air = true;
+                self.error = None;
+            }
+            self.air = "关闭中".into();
             if let Some(stop) = self.stop.take() {
-                self.pin_visible = false;
-                self.air = "关闭中".into();
                 let _ = stop.send(());
-            } else if self.air != "关闭中" {
-                self.start_air(ui.ctx());
             }
         }
     }

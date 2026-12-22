@@ -2,6 +2,10 @@
 
 需要 Rust 1.95 或更新版本、C++ 编译工具链和 Python 3.9+。当前锁文件在 Rust 1.100.1 上验证。建议在 x86-64 上安装 NASM 以启用 OpenH264 的汇编优化。准备固件和打包只用 Python 标准库。运行应用无需 Python，构建桌面应用无需 ESP-IDF。
 
+## GitHub 自动构建
+
+推送到 `main` 会触发 [Build LumaPort](https://github.com/mxl123/luma-port/actions/workflows/build.yml)，也可以在该页面选择 **Run workflow** 手动构建。打开一次运行，在 **Artifacts** 中下载 Windows x64 或 macOS 通用版 ZIP。两个平台分别编译、运行本机测试并打包，macOS 包使用临时签名。
+
 ## 首次构建前
 
 在仓库根目录运行以下命令，macOS 上将 `python` 换成 `python3`。执行 Cargo 构建、Clippy 或测试前均需先准备固件。

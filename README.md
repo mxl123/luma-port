@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="README.en.md">English</a> ·
+  <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">自动构建</a> ·
   <a href="docs/build.md">构建与打包</a> ·
   <a href="docs/mcp.md">17 个 MCP 工具</a> ·
   <a href="docs/receiver.md">投屏排错</a> ·
@@ -19,7 +20,10 @@
 **LumaPort** 是一款用 Rust 编写的 Windows 和 macOS 桌面应用。只想看屏幕时，用 iPhone 自带的「屏幕镜像」即可。接上 XIAO ESP32-S3 控制板后，你可以直接点击预览画面，也可以让多个 AI 客户端共用一个本机 MCP 服务。
 
 <p align="center">
-  <img src="docs/lumaport.png" width="860" alt="LumaPort 主窗口，左侧等待 AirPlay 投屏，右侧可连接 ESP32、选择定位方式和复制 MCP 地址">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/lumaport-dark.png">
+    <img src="docs/lumaport.png" width="860" alt="LumaPort 主窗口，左侧等待 AirPlay 投屏，右侧可连接 ESP32、选择定位方式和复制 MCP 地址">
+  </picture>
 </p>
 
 ## 工作原理
@@ -50,7 +54,7 @@ cargo build --release --locked
 
 ## 第一次连接
 
-1. **投屏。** 让电脑与 iPhone 接入同一个可信局域网。在 iPhone 控制中心打开「屏幕镜像」，选择 **LumaPort**。需要配对码时，在电脑窗口左下角点「显示」。
+1. **投屏。** 让电脑与 iPhone 接入同一个可信局域网。在 iPhone 控制中心打开「屏幕镜像」，选择 **LumaPort**。需要配对码时，在电脑窗口左下角点「显示配对码」。
 2. **连接控制板。** 使用带有 Tapveo v0.4.1 固件的 **Seeed Studio XIAO ESP32-S3**。用 USB 数据线接到电脑，在 iPhone 蓝牙设置里配对 `iphone-mcp-XXXX`。空白板请先按[固件安装说明](docs/board.md)操作。
 3. **校准。** 在 iPhone 上开启「辅助触控」，把指针颜色设为红色。保持竖屏，在「投屏控制」选择串口，核对竖屏坐标尺寸，点「连接 ESP32」。确认投屏和蓝牙连接的是同一部手机，在安全页面点「标定指针」。
 4. **试一次操作。** 在预览画面中单击、长按或拖动。默认使用「视觉校正」。连续点击大按钮时可以试「快速估算」，偏移时点「指针归零」。详见[定位与校准](docs/control.md)。

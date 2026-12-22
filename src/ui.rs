@@ -23,7 +23,7 @@ use std::{
 };
 use theme::*;
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Hash)]
 enum Page {
     Desk,
     Board,
@@ -79,7 +79,6 @@ pub struct Desktop {
     preview: Option<TextureHandle>,
     seq: u64,
     pointer_down: Option<(Pos2, Instant, u64)>,
-    logo: TextureHandle,
     focus: bool,
     #[cfg(debug_assertions)]
     debug_frame: usize,
@@ -88,14 +87,6 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup(&cc.egui_ctx);
-        let logo = cc.egui_ctx.load_texture(
-            "logo",
-            ColorImage::from_rgba_unmultiplied(
-                [256, 256],
-                include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")),
-            ),
-            TextureOptions::LINEAR,
-        );
         let dir = Settings::dir();
         let (prefs, error) = match Settings::load(&dir) {
             Ok(p) => (p, None),
@@ -130,7 +121,6 @@ impl Desktop {
             preview: None,
             seq: 0,
             pointer_down: None,
-            logo,
             focus: false,
             #[cfg(debug_assertions)]
             debug_frame: 0,
@@ -433,60 +423,32 @@ impl eframe::App for Desktop {
                 self.hub.control.set_paused(true);
             }
         }
-        TopBottomPanel::top("header")
-            .exact_height(66.)
-            .frame(
-                Frame::new()
-                    .fill(WHITE)
-                    .inner_margin(Margin::symmetric(22, 0)),
-            )
-            .show(ctx, |ui| self.header(ui));
+        let c = palette(ctx.style().visuals.dark_mode);
         if let Some(error) = self.error.clone() {
             TopBottomPanel::bottom("err")
                 .frame(
                     Frame::new()
-                        .fill(RED_PALE)
-                        .inner_margin(Margin::symmetric(20, 8)),
+                        .fill(c.panel)
+                        .inner_margin(Margin::symmetric(16, 8)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if btn(ui, "关闭提示", 68., 27., RED_PALE, RED).clicked() {
+                        if ui.button("关闭").clicked() {
                             self.error = None;
                         }
-                        ui.colored_label(RED, error);
+                        ui.add(Label::new(RichText::new(error).color(c.error)).wrap());
                     });
                 });
         }
         if !self.focus {
             SidePanel::right("settings")
-                .exact_width(376.)
+                .exact_width(340.)
                 .resizable(false)
-                .frame(
-                    Frame::new()
-                        .fill(WHITE)
-                        .inner_margin(Margin::symmetric(22, 18)),
-                )
-                .show(ctx, |ui| {
-                    ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_max_width(ui.available_width());
-                            match self.page {
-                                Page::Desk => self.desk(ui),
-                                Page::Board => self.board_page(ui),
-                                Page::Mcp => self.mcp_page(ui),
-                            }
-                            if let Some(msg) = self.task {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(msg);
-                                });
-                            }
-                        });
-                });
+                .frame(Frame::new().fill(c.panel).inner_margin(INSET))
+                .show(ctx, |ui| self.inspector(ui));
         }
         CentralPanel::default()
-            .frame(Frame::new().fill(CANVAS).inner_margin(16))
+            .frame(Frame::new().fill(c.canvas))
             .show(ctx, |ui| self.stage(ui));
         if let Some((text, when)) = &self.notice {
             if when.elapsed().as_secs_f32() < 3.5 {
@@ -495,11 +457,11 @@ impl eframe::App for Desktop {
                     .order(Order::Tooltip)
                     .show(ctx, |ui| {
                         Frame::new()
-                            .fill(INK)
+                            .fill(c.text)
                             .inner_margin(Margin::symmetric(18, 10))
                             .corner_radius(10)
                             .show(ui, |ui| {
-                                ui.colored_label(WHITE, text);
+                                ui.colored_label(c.panel, text);
                             });
                     });
             } else {

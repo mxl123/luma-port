@@ -1,0 +1,82 @@
+name: Build LumaPort
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS universal
+            runner: macos-15
+            python: python3
+          - platform: Windows x64
+            runner: windows-2025
+            python: python
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and verify firmware
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+          cargo fmt --check
+          ${{ matrix.python }} scripts/fetch_firmware.py
+          mkdir -p dist
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**/Cargo.toml') }}
+
+      - name: Test and package macOS for Apple silicon and Intel
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          rustup target add x86_64-apple-darwin
+          targets=(--target aarch64-apple-darwin --target x86_64-apple-darwin)
+          cargo build --release --locked "${targets[@]}"
+          cargo test --release --locked --target aarch64-apple-darwin
+          python3 scripts/notices.py dist/THIRD_PARTY.txt "${targets[@]}"
+          python3 scripts/package.py macos
+
+      - name: Test and package Windows x64
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+          python scripts/notices.py dist/THIRD_PARTY.txt --target x86_64-pc-windows-msvc
+          python scripts/package.py windows
+
+      - name: Upload application
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/LumaPort-*.zip
+          archive: false
+          if-no-files-found: error

@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="README.md">中文</a> ·
+  <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">Automated builds</a> ·
   <a href="docs/build.md">Build and package</a> ·
   <a href="docs/mcp.md">17 MCP tools</a> ·
   <a href="docs/receiver.md">Troubleshooting</a> ·
@@ -19,7 +20,10 @@
 **LumaPort** is a Rust desktop app for Windows and macOS. To view your iPhone screen, use the phone’s built-in Screen Mirroring. Connect a XIAO ESP32-S3 board to click directly in the preview or let several AI clients share one local MCP server.
 
 <p align="center">
-  <img src="docs/lumaport.png" width="860" alt="LumaPort waiting for an AirPlay stream on the left, with ESP32 connection settings, pointer modes and the MCP URL on the right">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/lumaport-dark.png">
+    <img src="docs/lumaport.png" width="860" alt="LumaPort waiting for an AirPlay stream on the left, with ESP32 connection settings, pointer modes and the MCP URL on the right">
+  </picture>
 </p>
 
 The desktop interface and detailed guides are in Chinese. Key controls are shown below with their on-screen labels.
@@ -52,7 +56,7 @@ If you already have a packaged build, unzip it and open `LumaPort.exe` or `LumaP
 
 ## Connect your iPhone
 
-1. **Mirror the screen.** Connect the computer and iPhone to the same trusted local network. In Control Center on the iPhone, open Screen Mirroring (屏幕镜像) and select **LumaPort**. If prompted for a PIN, click Show (显示) in the lower-left corner of the desktop window.
+1. **Mirror the screen.** Connect the computer and iPhone to the same trusted local network. In Control Center on the iPhone, open Screen Mirroring (屏幕镜像) and select **LumaPort**. If prompted for a PIN, click Show PIN (显示配对码) in the lower-left corner of the desktop window.
 2. **Connect the board.** Use a **Seeed Studio XIAO ESP32-S3** running Tapveo v0.4.1. Connect it to the computer with a USB data cable, then pair `iphone-mcp-XXXX` in the iPhone’s Bluetooth settings. For a blank board, follow the [firmware installation guide](docs/board.md) first.
 3. **Calibrate the pointer.** Enable AssistiveTouch (辅助触控) on the iPhone, set the pointer color to red and keep the phone upright. In Mirroring Controls (投屏控制), select the serial port, check the portrait coordinate dimensions and click Connect ESP32 (连接 ESP32). Verify that the mirrored phone is the one paired over Bluetooth. Open a screen where stray clicks are harmless, then click Calibrate Pointer (标定指针).
 4. **Try the preview.** Click, press and hold, or drag. Visual Correction (视觉校正) is the default. For repeated taps on large buttons, try Fast Estimate (快速估算). If the pointer drifts, click Reset Pointer (指针归零). See [pointer tracking and calibration](docs/control.md).
