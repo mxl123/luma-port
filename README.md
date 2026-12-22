@@ -50,7 +50,7 @@ cargo build --release --locked
 
 第三步从 [Tapveo v0.4.1](https://github.com/tapveo/core/releases/tag/v0.4.1) 下载固件并校验大小和 SHA-256，无需连接控制板。编译完成后运行 Windows 的 `target/release/lumaport.exe` 或 macOS 的 `./target/release/lumaport`。运行时无需 Python、Node.js 或单独的 MCP 进程。
 
-已有打包版本可直接解压，打开 `LumaPort.exe` 或 `LumaPort.app`。自行构建的包可能没有发布者签名或 Apple 公证。离线准备固件、生成 macOS 通用包和测试命令见[构建指南](docs/build.md)。
+使用预编译版本时，M 系列 Mac 选择 `Apple-Silicon-arm64`，Intel Mac 选择 `Intel-x86_64`，Windows 选择 `Windows-x64`。解压后打开 `LumaPort.app` 或 `LumaPort.exe`。构建包可能没有发布者签名或 Apple 公证。离线准备固件、打包和测试命令见[构建指南](docs/build.md)。
 
 ## 第一次连接
 

@@ -52,7 +52,7 @@ cargo build --release --locked
 
 The firmware script downloads [Tapveo v0.4.1](https://github.com/tapveo/core/releases/tag/v0.4.1) and verifies the file size and SHA-256 checksum. You can leave the board disconnected during the build. Run `target/release/lumaport.exe` on Windows or `./target/release/lumaport` on macOS. The app runs without Python, Node.js or a separate MCP process.
 
-If you already have a packaged build, unzip it and open `LumaPort.exe` or `LumaPort.app`. Local builds may lack a publisher signature or Apple notarization. The [build guide](docs/build.md) covers offline firmware setup, universal macOS builds and tests.
+For a prebuilt app, choose `Apple-Silicon-arm64` for an M-series Mac, `Intel-x86_64` for an Intel Mac or `Windows-x64` for Windows. Unzip the download and open `LumaPort.app` or `LumaPort.exe`. Builds may lack a publisher signature or Apple notarization. The [build guide](docs/build.md) covers offline firmware setup, packaging and tests.
 
 ## Connect your iPhone
 

@@ -4,7 +4,15 @@
 
 ## GitHub 自动构建
 
-推送到 `main` 会触发 [Build LumaPort](https://github.com/mxl123/luma-port/actions/workflows/build.yml)，也可以在该页面选择 **Run workflow** 手动构建。打开一次运行，在 **Artifacts** 中下载 Windows x64 或 macOS 通用版 ZIP。两个平台分别编译、运行本机测试并打包，macOS 包使用临时签名。
+推送到 `main` 会触发 [Build LumaPort](https://github.com/mxl123/luma-port/actions/workflows/build.yml)，也可以在该页面选择 **Run workflow** 手动构建。打开成功的运行，在 **Artifacts** 中按设备选择 ZIP。
+
+| 设备 | 文件名后缀 |
+| --- | --- |
+| Apple 芯片 Mac（M 系列） | `macOS-Apple-Silicon-arm64.zip` |
+| Intel Mac | `macOS-Intel-x86_64.zip` |
+| Windows x64 | `Windows-x64.zip` |
+
+Mac 上可在苹果菜单的「关于本机」中查看芯片或处理器。两个平台分别编译并运行本机测试，两个 macOS 应用包各自使用临时签名。
 
 ## 首次构建前
 
@@ -43,7 +51,7 @@ pwsh -File scripts/smoke.ps1 -Exe target/release/lumaport.exe
 
 使用 GNU 时，将清单命令中的目标改为 `x86_64-pc-windows-gnu`，并追加 `--mingw <MINGW64安装目录>`。冒烟测试会尝试在本机启动打包后的程序、确认 MCP 和接收器监听、列出工具并正常退出。请先关闭其他 LumaPort 实例及占用 47100 的旧接收器。设置了 `CARGO_TARGET_DIR` 时，相应替换测试程序路径。
 
-## macOS 通用包
+## macOS 分架构打包
 
 在装有 Xcode 命令行工具和 Rust 的 Mac 上运行。程序仅依赖系统框架。脚本生成带高分屏图标和本地网络用途说明的应用包，使用本机临时签名，再写入带执行权限的 ZIP。
 
@@ -52,11 +60,20 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 export MACOSX_DEPLOYMENT_TARGET=12.0
 cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
 mkdir -p dist
+for arch in aarch64 x86_64; do
+  python3 scripts/notices.py dist/THIRD_PARTY.txt --target "$arch-apple-darwin"
+  python3 scripts/package.py macos --arch "$arch"
+done
+```
+
+两个 ZIP 位于 `dist/`，各自包含对应架构的程序和依赖声明。打包脚本的 `--target` 可指定 Cargo 输出根目录，`--rcodesign` 可指定第三方签名工具。
+
+如需在本地生成通用包，在两个架构编译完成后运行以下命令。
+
+```sh
 python3 scripts/notices.py dist/THIRD_PARTY.txt --target aarch64-apple-darwin --target x86_64-apple-darwin
 python3 scripts/package.py macos
 ```
-
-构建产物位于 `dist/`。也可以指定 `--target` 指向已编译两个架构的 Cargo 输出根目录，`--rcodesign` 指向第三方签名工具。0.1.1 的 macOS 通用包在 Windows 主机上交叉编译，使用 `rcodesign` 临时签名。已核对两个架构的依赖、程序页、Info.plist 和图标摘要。尚未在 Mac 上验证启动、网络权限弹窗、蓝牙和 USB。
 
 ## 本机验收
 

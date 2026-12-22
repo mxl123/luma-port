@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macOS universal
+          - platform: macOS (Apple silicon and Intel)
             runner: macos-26-intel
             python: python3
           - platform: Windows x64
@@ -60,12 +60,13 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          targets=(--target aarch64-apple-darwin --target x86_64-apple-darwin)
-          cargo build --release --locked "${targets[@]}"
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
           host=$(rustc -vV | awk '/^host:/ {print $2}')
           cargo test --release --locked --target "$host"
-          python3 scripts/notices.py dist/THIRD_PARTY.txt "${targets[@]}"
-          python3 scripts/package.py macos
+          for arch in aarch64 x86_64; do
+            python3 scripts/notices.py dist/THIRD_PARTY.txt --target "$arch-apple-darwin"
+            python3 scripts/package.py macos --arch "$arch"
+          done
 
       - name: Test and package Windows x64
         if: runner.os == 'Windows'
@@ -75,9 +76,26 @@ jobs:
           python scripts/notices.py dist/THIRD_PARTY.txt --target x86_64-pc-windows-msvc
           python scripts/package.py windows
 
-      - name: Upload application
+      - name: Upload macOS for Apple silicon
+        if: runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/LumaPort-*.zip
+          path: dist/LumaPort-*-macOS-Apple-Silicon-arm64.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload macOS for Intel
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/LumaPort-*-macOS-Intel-x86_64.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Windows x64
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/LumaPort-*-Windows-x64.zip
           archive: false
           if-no-files-found: error

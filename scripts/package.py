@@ -16,15 +16,25 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text("utf-8"), re.M)[1]
 
 
-def universal(inputs):
-    """FAT_MAGIC, 32-bit offsets and 16 KiB alignment, just as for lipo -create."""
+# Rust target architecture -> Mach-O CPU type and download label.
+MAC_ARCHES = {
+    "x86_64": (0x1000007, "Intel-x86_64"),
+    "aarch64": (0x100000c, "Apple-Silicon-arm64"),
+}
+
+
+def mac_executable(inputs):
+    """Validate the thin executables. Only combine them for a universal build."""
+    # FAT_MAGIC, 32-bit offsets and 16 KiB alignment, just as for lipo -create.
     out = bytearray(8 + len(inputs) * 20)
     struct.pack_into(">II", out, 0, 0xcafebabe, len(inputs))
-    for i, path in enumerate(inputs):
+    for i, (arch, path) in enumerate(inputs.items()):
         blob = path.read_bytes()
         magic, cpu, subtype, filetype = struct.unpack_from("<4I", blob)
-        if (magic, cpu, filetype) != (0xfeedfacf, (0x1000007, 0x100000c)[i], 2):
+        if (magic, cpu, filetype) != (0xfeedfacf, MAC_ARCHES[arch][0], 2):
             raise ValueError(f"Unexpected architecture or file type in {path}")
+        if len(inputs) == 1:
+            return blob
         out.extend(bytes((-len(out)) % 16384))
         struct.pack_into(">5I", out, 8 + 20 * i, cpu, subtype, len(out), len(blob), 14)
         out.extend(blob)
@@ -47,18 +57,18 @@ def icon(release):
     return struct.pack(">4sI4sI", b"icns", len(png)+16, b"ic08", len(png)+8) + png
 
 
-def mac_bundle(target, root, signer):
-    binaries = [target / (arch+"-apple-darwin") / "release/lumaport"
-                for arch in ("x86_64", "aarch64")]
+def mac_bundle(target, root, signer, arch):
+    arches = [arch] if arch else MAC_ARCHES
+    binaries = {a: target / f"{a}-apple-darwin" / "release/lumaport" for a in arches}
     app = root / "LumaPort.app"
     contents = app / "Contents"
     main = contents / "MacOS/LumaPort"
     main.parent.mkdir(parents=True)
-    main.write_bytes(universal(binaries))
+    main.write_bytes(mac_executable(binaries))
     main.chmod(0o755)
     resources = contents / "Resources"
     resources.mkdir()
-    (resources / "LumaPort.icns").write_bytes(icon(binaries[1].parent))
+    (resources / "LumaPort.icns").write_bytes(icon(binaries[arch or "aarch64"].parent))
     (contents / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleName": "LumaPort", "CFBundleExecutable": "LumaPort",
         "CFBundlePackageType": "APPL", "CFBundleIdentifier": "app.lumaport.desktop",
@@ -84,17 +94,22 @@ def main():
     p.add_argument("--target", type=Path, default=Path(os.environ.get("CARGO_TARGET_DIR", ROOT/"target")))
     p.add_argument("--out", type=Path, default=ROOT/"dist")
     p.add_argument("--notices", type=Path, default=ROOT/"dist/THIRD_PARTY.txt")
+    p.add_argument("--arch", choices=MAC_ARCHES, help="macOS target architecture (default: universal)")
     p.add_argument("--rcodesign")
     args = p.parse_args()
+    if args.platform == "windows" and args.arch:
+        p.error("--arch is only available for macOS")
     args.out.mkdir(exist_ok=True, parents=True)
-    suffix = "Windows-x64" if args.platform == "windows" else "macOS-universal"
+    suffix = "Windows-x64"
+    if args.platform == "macos":
+        suffix = "macOS-" + (MAC_ARCHES[args.arch][1] if args.arch else "universal")
     dest = args.out / f"LumaPort-{VERSION}-{suffix}.zip"
     with TemporaryDirectory(prefix="lumaport-") as tmp:
         root = Path(tmp)
         if args.platform == "windows":
             shutil.copyfile(args.target / "release/lumaport.exe", root / "LumaPort.exe")
         else:
-            mac_bundle(args.target, root, args.rcodesign)
+            mac_bundle(args.target, root, args.rcodesign, args.arch)
         shutil.copyfile(args.notices, root / "THIRD_PARTY.txt")
         for doc in (
             "README.md", "README.en.md", "LICENSE", "THIRD_PARTY.md",
