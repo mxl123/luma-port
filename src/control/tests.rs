@@ -342,3 +342,31 @@ fn multi_resolution_profiles_persist_hot_switch_and_suggest_from_frame() -> Resu
     assert_eq!((s3.width, s3.height), (360, 800));
     Ok(())
 }
+
+#[test]
+fn snapped_ios_pointer_outline_is_detected_and_solid_red_icons_ignored() {
+    let mut img = RgbImage::new(498, 1080);
+    // Solid red app icon (must be ignored).
+    for y in 220..300 {
+        for x in 380..460 {
+            img.put_pixel(x, y, Rgb([210, 25, 25]));
+        }
+    }
+    // Hollow rounded-rect snapped pointer outline around an icon (~95x95 px, 4 px border).
+    let (x0, y0, x1, y1) = (360u32, 935u32, 465u32, 1045u32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let on_edge = (x - x0) < 4 || (x1 - x) < 4 || (y - y0) < 4 || (y1 - y) < 4;
+            if on_edge {
+                img.put_pixel(x, y, Rgb([215, 20, 20]));
+            }
+        }
+    }
+    let map = iphone_mcp_vision::ScreenMap::detect(&img, 430.0, 932.0);
+    let mut ring = iphone_mcp_vision::RingColor::default();
+    ring.size_tol = 0.70;
+    let hits = ring.find_all(&img, &map, &[]);
+    assert_eq!(hits.len(), 1);
+    let (cx, cy) = map.px_to_pt(hits[0].x_px, hits[0].y_px);
+    assert!((cx - 356.0).abs() < 4.0 && (cy - 854.0).abs() < 4.0);
+}

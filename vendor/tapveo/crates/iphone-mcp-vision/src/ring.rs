@@ -206,6 +206,7 @@ impl RingColor {
         let (dmin, dmax) = (d_px * (1.0 - self.size_tol), d_px * (1.0 + self.size_tol));
         let mut seen = vec![false; w * h];
         let mut out = Vec::new();
+        let mut snapped = Vec::new();
         let mut stack = Vec::new();
         for sy in 0..h {
             for sx in 0..w {
@@ -266,11 +267,104 @@ impl RingColor {
                         continue;
                     }
                 }
+                let mut maybe_snapped = || {
+                    let (w_pt, h_pt) = (bw / ppp, bh / ppp);
+                    let aspect = bw / bh;
+                    // Snapped iOS pointer animations morph the ring into a thin hollow rounded
+                    // rectangle around an icon or button (at least ~52 pt on the larger side).
+                    if w_pt.max(h_pt) < 52.0
+                        || w_pt.min(h_pt) < 24.0
+                        || w_pt > 160.0
+                        || h_pt > 160.0
+                        || !(0.30..=3.5).contains(&aspect)
+                    {
+                        return;
+                    }
+                    let area = bw * bh;
+                    if pts.len() as f64 / area > 0.35 {
+                        return;
+                    }
+                    let (cx, cy) = ((x0 + x1 + 1.0) / 2.0, (y0 + y1 + 1.0) / 2.0);
+                    let mut r_sum = 0.0;
+                    for &(px, py) in &pts {
+                        r_sum += ((px as f64 + 0.5 - cx).powi(2) + (py as f64 + 0.5 - cy).powi(2)).sqrt();
+                    }
+                    let r_mean = r_sum / pts.len() as f64;
+                    let mut r_var = 0.0;
+                    for &(px, py) in &pts {
+                        let d = ((px as f64 + 0.5 - cx).powi(2) + (py as f64 + 0.5 - cy).powi(2)).sqrt() - r_mean;
+                        r_var += d * d;
+                    }
+                    let circ = 1.0 - (r_var / pts.len() as f64).sqrt() / r_mean.max(1e-6);
+                    // Exclude pure oversized circles; snapped outlines have straight sides.
+                    if circ >= 0.90 {
+                        return;
+                    }
+                    let band = (self.thickness_pt * ppp * 2.5).clamp(4.0, 14.0);
+                    let mut on_border = 0usize;
+                    let (mut top_min, mut top_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                    let (mut bot_min, mut bot_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                    let (mut left_min, mut left_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                    let (mut right_min, mut right_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for &(px, py) in &pts {
+                        let (fx, fy) = (px as f64, py as f64);
+                        let dt = fy - y0;
+                        let db = y1 - fy;
+                        let dl = fx - x0;
+                        let dr = x1 - fx;
+                        if dt.min(db).min(dl).min(dr) <= band {
+                            on_border += 1;
+                        }
+                        if dt <= band {
+                            top_min = top_min.min(fx);
+                            top_max = top_max.max(fx);
+                        }
+                        if db <= band {
+                            bot_min = bot_min.min(fx);
+                            bot_max = bot_max.max(fx);
+                        }
+                        if dl <= band {
+                            left_min = left_min.min(fy);
+                            left_max = left_max.max(fy);
+                        }
+                        if dr <= band {
+                            right_min = right_min.min(fy);
+                            right_max = right_max.max(fy);
+                        }
+                    }
+                    let border_ratio = on_border as f64 / pts.len() as f64;
+                    let span_ok = |lo: f64, hi: f64, total: f64| {
+                        lo.is_finite() && (hi - lo + 1.0) / total >= 0.50
+                    };
+                    if border_ratio >= 0.90
+                        && span_ok(top_min, top_max, bw)
+                        && span_ok(bot_min, bot_max, bw)
+                        && span_ok(left_min, left_max, bh)
+                        && span_ok(right_min, right_max, bh)
+                    {
+                        let (xp, yp) = map.px_to_pt(cx, cy);
+                        if !exclude_pt
+                            .iter()
+                            .any(|r| xp >= r[0] && xp <= r[2] && yp >= r[1] && yp <= r[3])
+                        {
+                            snapped.push(RingHit {
+                                x_px: cx,
+                                y_px: cy,
+                                score: (border_ratio * 0.88).clamp(0.0, 0.9) as f32,
+                                requires_motion_verification: false,
+                                outer_radius_px: bw.max(bh) / 2.0,
+                                clipped: false,
+                            });
+                        }
+                    }
+                };
                 if bw < dmin || bw > dmax || bh < dmin || bh > dmax {
+                    maybe_snapped();
                     rej("size_out_of_range", format!("bbox {:.1}x{:.1} pt, want {:.1}±{:.0}%", bw / ppp, bh / ppp, self.outer_diameter_pt, self.size_tol * 100.0));
                     continue;
                 }
                 if (bw / bh) < 0.75 || (bw / bh) > 1.33 {
+                    maybe_snapped();
                     rej("aspect", format!("w/h {:.2}", bw / bh));
                     continue;
                 }
@@ -286,6 +380,7 @@ impl RingColor {
                     continue;
                 }
                 if circ < self.min_circularity {
+                    maybe_snapped();
                     rej("low_circularity", format!("circ {circ:.2} < {:.2}", self.min_circularity));
                     continue;
                 }
@@ -307,6 +402,9 @@ impl RingColor {
             {
                 out.push(hit);
             }
+        }
+        if out.is_empty() && !snapped.is_empty() {
+            out.extend(snapped);
         }
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out
