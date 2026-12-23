@@ -344,7 +344,11 @@ pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, Motio
         .detector
         .ring
         .or(old_ring)
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            let mut r = iphone_mcp_vision::RingColor::default();
+            r.size_tol = 0.70;
+            r
+        });
     ensure!(
         (8.0..=128.0).contains(&ring.outer_diameter_pt)
             && (0.5..=20.0).contains(&ring.thickness_pt)
