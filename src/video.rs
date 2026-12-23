@@ -73,7 +73,9 @@ struct Clock {
     seq: u64,
     samples: u32,
     bytes: usize,
+    min_gap_ms: u32,
     max_gap_ms: u32,
+    stall_gaps: u32,
     last_at: Option<Instant>,
     since: Option<Instant>,
     fps: f32,
@@ -233,7 +235,13 @@ impl Video {
             let gap_ms = at.duration_since(prev).as_millis().min(u32::MAX as u128) as u32;
             // Gaps > 900 ms mean the iPhone screen was static/idle, not network jitter.
             if gap_ms < 900 {
+                if c.min_gap_ms == 0 || gap_ms < c.min_gap_ms {
+                    c.min_gap_ms = gap_ms;
+                }
                 c.max_gap_ms = c.max_gap_ms.max(gap_ms);
+                if gap_ms >= 350 {
+                    c.stall_gaps += 1;
+                }
             }
         }
         c.last_at = Some(at);
@@ -246,12 +254,15 @@ impl Video {
         if dt >= 1. {
             let fps = (c.samples - 1) as f32 / dt;
             let bitrate_mbps = (c.bytes as f32 * 8.0) / (dt * 1_000_000.0);
-            let active_motion = c.samples >= 6;
+            // AirPlay naturally drops to 1–12 fps on static or slow-changing UI screens.
+            // Treat a window as active high-rate motion only when the sender is actively
+            // pushing frames quickly (min gap <= 55 ms and >= 16 frames/s).
+            let active_motion = c.samples >= 16 && c.min_gap_ms > 0 && c.min_gap_ms <= 55;
             let health = if !active_motion {
-                c.health
-            } else if c.max_gap_ms >= 350 || fps < 12.0 {
+                NetworkHealth::Good
+            } else if c.max_gap_ms >= 450 && c.stall_gaps >= 2 {
                 NetworkHealth::Poor
-            } else if c.max_gap_ms >= 180 || fps < 22.0 {
+            } else if c.max_gap_ms >= 220 || c.stall_gaps >= 1 {
                 NetworkHealth::Fair
             } else {
                 NetworkHealth::Good
@@ -261,7 +272,9 @@ impl Video {
             c.health = health;
             c.samples = 1;
             c.bytes = 0;
+            c.min_gap_ms = 0;
             c.max_gap_ms = 0;
+            c.stall_gaps = 0;
             c.since = Some(at);
             window_sample = Some((health, active_motion));
         }

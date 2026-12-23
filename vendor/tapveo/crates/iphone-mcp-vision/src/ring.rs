@@ -371,12 +371,21 @@ impl RingColor {
                 let (cx, cy) = ((x0 + x1 + 1.0) / 2.0, (y0 + y1 + 1.0) / 2.0);
                 let radii: Vec<f64> = pts.iter().map(|&(x, y)| ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt()).collect();
                 let mean = radii.iter().sum::<f64>() / radii.len() as f64;
+                let max_r = radii.iter().copied().fold(0.0_f64, f64::max);
                 let std = (radii.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / radii.len() as f64).sqrt();
+                let half = bw.max(bh) / 2.0;
                 // A ring has its pixels near the rim; a filled disc / blob has mean radius ≈ 0.67 R.
-                let rim = mean / (bw.max(bh) / 2.0);
+                let rim = mean / half;
                 let circ = 1.0 - std / mean.max(1e-6);
                 if rim < 0.8 {
                     rej("not_ring_shaped", format!("rim {rim:.2} (filled blob ≈0.67)"));
+                    continue;
+                }
+                // A circle's pixels stay within ~1.05 * half-width of the centre; hollow rounded-square
+                // app icons extend out to ~1.20–1.35 * half-width at their corners.
+                if max_r / half > 1.12 {
+                    maybe_snapped();
+                    rej("square_corners", format!("max_r/half {:.2} > 1.12", max_r / half));
                     continue;
                 }
                 if circ < self.min_circularity {

@@ -417,7 +417,10 @@ pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, Motio
         .or(old_ring)
         .unwrap_or_else(|| {
             let mut r = iphone_mcp_vision::RingColor::default();
-            r.size_tol = 0.70;
+            // Cover iOS AssistiveTouch pointer sizes (~18–54 pt) without swallowing
+            // 13 pt folder mini-icons or 60–64 pt Home Screen app icons.
+            r.outer_diameter_pt = 36.0;
+            r.size_tol = 0.50;
             r
         });
     ensure!(

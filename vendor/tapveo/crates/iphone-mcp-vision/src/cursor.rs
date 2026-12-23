@@ -197,7 +197,43 @@ impl CursorDetector {
         global_fallback: bool,
     ) -> Option<Detection> {
         if let Some(ring) = &self.ring {
-            let hits = ring.find_all(img, map, &[]);
+            let mut hits = ring.find_all(img, map, &[]);
+            // If multiple ring-like candidates exist and a previous frame is available,
+            // prefer candidates whose pixels actually changed (the moving pointer vs static icons).
+            if hits.len() > 1 {
+                if let Some(prev_img) = prev.filter(|p| p.dimensions() == img.dimensions()) {
+                    let (iw, ih) = (img.width() as i32, img.height() as i32);
+                    let moved: Vec<_> = hits
+                        .iter()
+                        .copied()
+                        .filter(|h| {
+                            let r = (h.outer_radius_px.ceil() as i32).clamp(4, 48);
+                            let cx = h.x_px.round() as i32;
+                            let cy = h.y_px.round() as i32;
+                            let mut changed = 0usize;
+                            for y in (cy - r).max(0)..=(cy + r).min(ih - 1) {
+                                for x in (cx - r).max(0)..=(cx + r).min(iw - 1) {
+                                    let a = img.get_pixel(x as u32, y as u32);
+                                    let b = prev_img.get_pixel(x as u32, y as u32);
+                                    if a[0].abs_diff(b[0]) > 24
+                                        || a[1].abs_diff(b[1]) > 24
+                                        || a[2].abs_diff(b[2]) > 24
+                                    {
+                                        changed += 1;
+                                        if changed >= 12 {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                            false
+                        })
+                        .collect();
+                    if !moved.is_empty() {
+                        hits = moved;
+                    }
+                }
+            }
             // Several rings (should not happen): prefer the one nearest the hint.
             let pick = match hint {
                 Some((hx, hy)) => hits.iter().min_by(|a, b| {

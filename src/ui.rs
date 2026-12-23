@@ -512,10 +512,20 @@ impl Desktop {
                     match res {
                         Err(e) => {
                             if prior == Some("正在自动校准指针") {
-                                self.auto_cal_note = Some(
+                                let detail = format!("{e:#}");
+                                let note = if detail.contains("pointer not found")
+                                    || detail.contains("cursor not found")
+                                    || detail.contains("pointer_lost")
+                                {
                                     "未能自动找到红色指针，请确认已在 iPhone 开启「辅助触控」并将指针颜色设为红色。"
-                                        .into(),
-                                );
+                                        .into()
+                                } else {
+                                    format!(
+                                        "指针自动校准未完成，可点下方重试（{}）",
+                                        detail
+                                    )
+                                };
+                                self.auto_cal_note = Some(note);
                             } else {
                                 self.error = Some(format!("{e:#}"));
                             }
