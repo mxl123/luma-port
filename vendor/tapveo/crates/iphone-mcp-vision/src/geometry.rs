@@ -31,16 +31,6 @@ impl ScreenMap {
     /// is too small (e.g. the phone shows a black screen) or matches neither aspect.
     pub fn detect(img: &RgbImage, w_pt: f64, h_pt: f64) -> Self {
         let (w, h) = img.dimensions();
-        let bright = |x: u32, y: u32| {
-            let p = img.get_pixel(x, y);
-            p[0] as u32 + p[1] as u32 + p[2] as u32 > 3 * 16
-        };
-        let row_has = |y: u32| (0..w).step_by(2).filter(|&x| bright(x, y)).count() > (w as usize / 200).max(1);
-        let col_has = |x: u32| (0..h).step_by(2).filter(|&y| bright(x, y)).count() > (h as usize / 200).max(1);
-        let top = (0..h).find(|&y| row_has(y));
-        let bottom = (0..h).rev().find(|&y| row_has(y));
-        let left = (0..w).find(|&x| col_has(x));
-        let right = (0..w).rev().find(|&x| col_has(x));
         let full_for = |rw: u32, rh: u32| {
             if rw > rh {
                 Self::full(img, h_pt, w_pt)
@@ -52,10 +42,23 @@ impl ScreenMap {
         // A frame that already has the screen's aspect (UxPlay scales the picture to exactly the
         // phone screen) has no borders: trimming "black" margins would then crop the app's own black
         // UI (e.g. Calculator) and mis-map every point (measured: 1.072 instead of 1.158 px/pt).
+        // Check the aspect ratio before scanning pixels so matching frames take O(1) time.
         let fa = w as f64 / h as f64;
         if (fa / (w_pt / h_pt) - 1.0).abs() <= 0.02 || (fa / (h_pt / w_pt) - 1.0).abs() <= 0.02 {
             return full;
         }
+        let raw = img.as_raw();
+        let stride = w as usize * 3;
+        let bright = |x: u32, y: u32| {
+            let i = y as usize * stride + x as usize * 3;
+            raw[i] as u32 + raw[i + 1] as u32 + raw[i + 2] as u32 > 3 * 16
+        };
+        let row_has = |y: u32| (0..w).step_by(2).filter(|&x| bright(x, y)).count() > (w as usize / 200).max(1);
+        let col_has = |x: u32| (0..h).step_by(2).filter(|&y| bright(x, y)).count() > (h as usize / 200).max(1);
+        let top = (0..h).find(|&y| row_has(y));
+        let bottom = (0..h).rev().find(|&y| row_has(y));
+        let left = (0..w).find(|&x| col_has(x));
+        let right = (0..w).rev().find(|&x| col_has(x));
         let (Some(t), Some(b), Some(l), Some(r)) = (top, bottom, left, right) else { return full };
         let rect = PxRect { x: l, y: t, w: r - l + 1, h: b - t + 1 };
         if rect.w < w / 4 || rect.h < h / 4 {

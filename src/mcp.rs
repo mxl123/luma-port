@@ -59,6 +59,10 @@ params!(TypeText { text: String });
 params!(Key { combo: String });
 params!(Screenshot { max_side:Option<u32>, fresh:Option<bool> });
 params!(Watch { timeout_ms:Option<u64>, settle_ms:Option<u64>, max_side:Option<u32> });
+params!(ScreenSize {
+    width: u32,
+    height: u32
+});
 
 fn success(val: Value) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(val.to_string())])
@@ -70,8 +74,21 @@ fn fail(e: anyhow::Error) -> CallToolResult {
 impl Phone {
     fn info(&self) -> Value {
         let (w, h) = self.hub.size();
-        json!({"width":w,"height":h,"paused":self.hub.control.paused(),
-            "coordinate_origin":"top-left","stream":self.hub.video.info()})
+        let stream = self.hub.video.info();
+        let suggested = self.hub.video.latest().ok().and_then(|f| {
+            let (fw, fh) = f.rgb.dimensions();
+            self.hub.control.suggest_size(fw, fh)
+        });
+        json!({
+            "width": w,
+            "height": h,
+            "paused": self.hub.control.paused(),
+            "coordinate_origin": "top-left",
+            "stream": stream,
+            "profiles": self.hub.control.profiles(),
+            "presets": crate::control::PHONE_PRESETS,
+            "suggested_size": suggested,
+        })
     }
     fn finish(&self, name: &'static str, start: Instant, result: Result<CallToolResult>) -> Reply {
         self.hub.record(name, start.elapsed(), result.is_ok());
@@ -85,15 +102,19 @@ impl Phone {
         extra: Value,
     ) -> Result<CallToolResult> {
         let size = self.hub.size();
-        let _permit = self
-            .hub
-            .encoders
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("screenshot busy, retry shortly"))?;
+        let side = side.unwrap_or(1024);
         let epoch = f.epoch;
-        let mut shot =
-            tokio::task::spawn_blocking(move || f.screenshot(size, side.unwrap_or(1024))).await??;
+        let mut shot = if let Some(cached) = f.screenshot_cached(size, side) {
+            cached
+        } else {
+            let _permit = self
+                .hub
+                .encoders
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| anyhow::anyhow!("screenshot busy, retry shortly"))?;
+            tokio::task::spawn_blocking(move || f.screenshot(size, side)).await??
+        };
         ensure!(
             self.hub.video.latest()?.epoch == epoch,
             "mirror session changed"
@@ -190,10 +211,29 @@ impl Phone {
     }
 
     #[tool(
-        description = "Get configured portrait coordinate size and mirror status. Works even when disconnected."
+        description = "Get configured portrait coordinate size, saved per-resolution profiles, presets, and mirror status. Works even when disconnected."
     )]
     async fn screen_info(&self) -> Reply {
         self.finish("screen_info", Instant::now(), Ok(success(self.info())))
+    }
+
+    #[tool(
+        description = "Switch portrait coordinate size (width, height in points, 100..=4096) and load its per-resolution calibration profile without disconnecting the board."
+    )]
+    async fn set_screen_size(&self, Parameters(p): Parameters<ScreenSize>) -> Reply {
+        let start = Instant::now();
+        let hub = self.hub.clone();
+        let result = async move {
+            let val = tokio::task::spawn_blocking(move || {
+                let status = hub.control.set_screen_size(p.width, p.height)?;
+                *hub.dimensions.write().unwrap() = (p.width, p.height);
+                Ok::<Value, anyhow::Error>(status)
+            })
+            .await??;
+            Ok(success(val))
+        }
+        .await;
+        self.finish("set_screen_size", start, result)
     }
 
     #[tool(

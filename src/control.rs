@@ -21,7 +21,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use frames::{FrameReader, Guard, Snapshot};
-pub use profile::default_size;
+pub use profile::{
+    default_size, list_profiles, suggest_for_frame, valid_size, ProfileSummary, SizeSuggestion,
+    PHONE_PRESETS,
+};
 
 pub enum Link {
     Serial(Option<String>),
@@ -141,6 +144,37 @@ impl Control {
         Ok(())
     }
 
+    pub fn profiles(&self) -> Vec<ProfileSummary> {
+        list_profiles(&self.dir)
+    }
+
+    pub fn suggest_size(&self, frame_w: u32, frame_h: u32) -> Option<SizeSuggestion> {
+        suggest_for_frame(&self.dir, frame_w, frame_h)
+    }
+
+    pub fn set_screen_size(&self, width: u32, height: u32) -> Result<Value> {
+        let mut state = self.try_lock()?;
+        let (config, motion) = profile::load(&self.dir, width, height)?;
+        let calibrated = motion.calibrated;
+        let fast = state.fast;
+        if let Some(session) = &mut state.session {
+            if session.actions.motion().cfg.calibrated {
+                let _ = profile::save(&self.dir, &session.actions.motion().cfg);
+            }
+            session.actions.replace_motion_profile(config, motion, fast);
+            session.last_pointer = None;
+            return session.status(self.paused());
+        }
+        Ok(json!({
+            "connected": false,
+            "width": width,
+            "height": height,
+            "calibrated": calibrated,
+            "paused": self.paused(),
+            "fast": fast,
+        }))
+    }
+
     pub fn disconnect(&self) -> Result<()> {
         // Stop a compound operation at the next command boundary, and wait for
         // button-up before the maintenance worker takes ownership of the port.
@@ -149,6 +183,11 @@ impl Control {
             .state
             .lock()
             .map_err(|_| anyhow!("控制器异常，请重启应用"))?;
+        if let Some(session) = &state.session {
+            if session.actions.motion().cfg.calibrated {
+                let _ = profile::save(&self.dir, &session.actions.motion().cfg);
+            }
+        }
         state.session = None;
         Ok(())
     }
@@ -225,7 +264,7 @@ impl Control {
         {
             session.reset_pointer(fast);
         }
-        let result = session.execute(command, fast);
+        let result = session.execute(command, fast, &self.dir);
         if result.is_err() {
             // An acknowledgement could have been lost after the board moved.
             session.reset_pointer(fast);
@@ -302,7 +341,12 @@ impl Session {
         Ok(status)
     }
 
-    fn execute(&mut self, command: Command, fast: bool) -> Result<Value> {
+    fn execute(
+        &mut self,
+        command: Command,
+        fast: bool,
+        config_dir: &std::path::Path,
+    ) -> Result<Value> {
         use Command::*;
 
         let homing = matches!(command, PointerHome {});
@@ -369,6 +413,7 @@ impl Session {
             Calibrate {} => {
                 let (samples, _) = a.calibrate_vision(&[2, 5, 10, 20, 40], 0)?;
                 a.cfg.tap.edge_approach = true;
+                profile::save(config_dir, &a.motion().cfg)?;
                 self.reset_pointer(fast);
                 json!({"calibrated":true,"samples":samples})
             }

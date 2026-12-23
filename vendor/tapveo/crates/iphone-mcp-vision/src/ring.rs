@@ -161,14 +161,30 @@ impl RingColor {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let ppp = map.px_per_pt();
         let mut mask = vec![false; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let (hh, s, v) = hue_sat_val(img.get_pixel(x as u32, y as u32));
-                mask[y * w + x] = s >= self.min_sat && v >= self.min_val && self.hue_ok(hh);
+        let min_v_u8 = (self.min_val * 255.0).floor().max(0.0) as u8;
+        let mut mask_px = 0usize;
+        for (slot, rgb) in mask.iter_mut().zip(img.as_raw().chunks_exact(3)) {
+            let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
+            let mx = r.max(g).max(b);
+            if mx < min_v_u8 {
+                continue;
+            }
+            let mn = r.min(g).min(b);
+            let d = mx - mn;
+            if d == 0 && self.min_sat > 0.0 {
+                continue;
+            }
+            let (hh, s, v) = hue_sat_val(&image::Rgb([r, g, b]));
+            if s >= self.min_sat && v >= self.min_val && self.hue_ok(hh) {
+                *slot = true;
+                mask_px += 1;
             }
         }
         if let Some(d) = diag.as_deref_mut() {
-            d.mask_px = mask.iter().filter(|m| **m).count();
+            d.mask_px = mask_px;
+        }
+        if mask_px == 0 {
+            return Vec::new();
         }
         // Label on a 1-px dilated copy (bridges JPEG gaps); measure on the original pixels.
         let mut dil = mask.clone();

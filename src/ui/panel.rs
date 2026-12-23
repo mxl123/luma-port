@@ -141,25 +141,118 @@ impl Desktop {
         });
         rule(ui);
         ui.heading("指针");
+        let saved_profiles = self.profiles.clone();
+        let current_preset = crate::control::PHONE_PRESETS
+            .iter()
+            .find(|p| (p.width, p.height) == self.size)
+            .map(|p| format!("{} ({}×{})", p.label, p.width, p.height))
+            .unwrap_or_else(|| format!("自定义 ({}×{})", self.size.0, self.size.1));
+        ui.add_enabled_ui(idle, |ui| {
+            let mut picked: Option<Size> = None;
+            ComboBox::from_id_salt("phone_preset")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(current_preset)
+                .show_ui(ui, |ui| {
+                    for preset in crate::control::PHONE_PRESETS {
+                        let calibrated = saved_profiles.iter().any(|s| {
+                            s.width == preset.width && s.height == preset.height && s.calibrated
+                        });
+                        let text = if calibrated {
+                            format!(
+                                "{} ({}×{}) · 已标定",
+                                preset.label, preset.width, preset.height
+                            )
+                        } else {
+                            format!("{} ({}×{})", preset.label, preset.width, preset.height)
+                        };
+                        if ui
+                            .selectable_label(self.size == (preset.width, preset.height), text)
+                            .clicked()
+                        {
+                            picked = Some((preset.width, preset.height));
+                        }
+                    }
+                    for prof in &saved_profiles {
+                        if crate::control::PHONE_PRESETS
+                            .iter()
+                            .any(|p| p.width == prof.width && p.height == prof.height)
+                        {
+                            continue;
+                        }
+                        let text = if prof.calibrated {
+                            format!("自定义 ({}×{}) · 已标定", prof.width, prof.height)
+                        } else {
+                            format!("自定义 ({}×{})", prof.width, prof.height)
+                        };
+                        if ui
+                            .selectable_label(self.size == (prof.width, prof.height), text)
+                            .clicked()
+                        {
+                            picked = Some((prof.width, prof.height));
+                        }
+                    }
+                });
+            if let Some(next) = picked {
+                if next != self.size {
+                    self.apply_size(next);
+                }
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("竖屏坐标");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().interact_size.x = 71.;
+                if connected && self.size != self.hub.size() {
+                    if ui
+                        .add_enabled(
+                            idle && crate::control::valid_size(self.size.0, self.size.1),
+                            Button::new("应用"),
+                        )
+                        .clicked()
+                    {
+                        self.apply_size(self.size);
+                    }
+                }
+                ui.spacing_mut().interact_size.x = 64.;
                 ui.add_enabled(
-                    !connected && idle,
+                    idle,
                     DragValue::new(&mut self.size.1)
                         .range(100..=4096)
                         .suffix(" pt"),
                 );
                 ui.label("×");
                 ui.add_enabled(
-                    !connected && idle,
+                    idle,
                     DragValue::new(&mut self.size.0)
                         .range(100..=4096)
                         .suffix(" pt"),
                 );
             });
         });
+        if let Ok(frame) = self.hub.video.latest() {
+            let (fw, fh) = frame.rgb.dimensions();
+            if let Some(sug) = self.hub.control.suggest_size(fw, fh) {
+                let (sw, sh) = (fw.min(fh) as f64, fw.max(fh) as f64);
+                let cur_aspect = self.size.0 as f64 / self.size.1.max(1) as f64;
+                let frame_aspect = sw / sh.max(1.0);
+                if (cur_aspect / frame_aspect - 1.0).abs() > 0.02
+                    && (sug.width, sug.height) != self.size
+                {
+                    ui.horizontal(|ui| {
+                        note(
+                            ui,
+                            format!(
+                                "检测到投屏比例接近 {} ({}×{})",
+                                sug.label, sug.width, sug.height
+                            ),
+                        );
+                        if ui.add_enabled(idle, Button::new("切换")).clicked() {
+                            self.apply_size((sug.width, sug.height));
+                        }
+                    });
+                }
+            }
+        }
         let hint = if self.fast {
             "复用指针位置，偏移时请归零或切回视觉校正。"
         } else {

@@ -10,9 +10,24 @@ use image::RgbImage;
 use iphone_mcp_vision::ScreenMap;
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
+
+struct EncodeScratch {
+    resizer: Resizer,
+    pixels: Vec<u8>,
+    jpeg: Vec<u8>,
+}
+
+thread_local! {
+    static ENCODE_SCRATCH: RefCell<EncodeScratch> = RefCell::new(EncodeScratch {
+        resizer: Resizer::new(),
+        pixels: Vec::new(),
+        jpeg: Vec::new(),
+    });
+}
 use tokio::sync::watch;
 
 pub type Size = (u32, u32);
@@ -85,11 +100,16 @@ impl Region {
         let xs = self.x.clone().step_by(self.x.len().div_ceil(160));
         let ys = self.y.clone().step_by(self.y.len().div_ceil(160));
         let mut remaining = (xs.len() * ys.len()).div_ceil(100).max(4);
+        let (raw_a, raw_b) = (a.as_raw(), b.as_raw());
+        let stride = a.width() as usize * 3;
         for y in ys {
+            let row = y as usize * stride;
             for x in xs.clone() {
-                let p = a.get_pixel(x, y);
-                let q = b.get_pixel(x, y);
-                if (0..3).any(|i| p[i].abs_diff(q[i]) > 40) {
+                let i = row + x as usize * 3;
+                if raw_a[i].abs_diff(raw_b[i]) > 40
+                    || raw_a[i + 1].abs_diff(raw_b[i + 1]) > 40
+                    || raw_a[i + 2].abs_diff(raw_b[i + 2]) > 40
+                {
                     remaining -= 1;
                     if remaining == 0 {
                         return true;
@@ -311,11 +331,18 @@ impl Video {
     }
 }
 
-fn sample(rgb: &RgbImage) -> Vec<u8> {
-    let mut result = Vec::with_capacity(32 * 56 * 3);
+fn sample(rgb: &RgbImage) -> [u8; 32 * 56 * 3] {
+    let mut result = [0u8; 32 * 56 * 3];
+    let raw = rgb.as_raw();
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let stride = w * 3;
+    let mut out = 0;
     for y in 0..56 {
+        let row = (y * h / 56) * stride;
         for x in 0..32 {
-            result.extend_from_slice(&rgb.get_pixel(x * rgb.width() / 32, y * rgb.height() / 56).0);
+            let i = row + (x * w / 32) * 3;
+            result[out..out + 3].copy_from_slice(&raw[i..i + 3]);
+            out += 3;
         }
     }
     result
@@ -326,16 +353,7 @@ impl Frame {
         ScreenMap::detect(&self.rgb, size.0 as f64, size.1 as f64)
     }
 
-    pub fn screenshot(&self, size: Size, side: u32) -> Result<Shot> {
-        ensure!((128..=2160).contains(&side), "max_side must be 128..2160");
-        let mut shot = if side == 1024 {
-            if self.common.get().is_none() {
-                let _ = self.common.set(self.encode(side)?);
-            }
-            self.common.get().unwrap().clone()
-        } else {
-            self.encode(side)?
-        };
+    fn attach_meta(&self, mut shot: Shot, size: Size) -> Shot {
         shot.meta["age_ms"] = json!(self.at.elapsed().as_millis());
         let map = self.map(size);
         let c = map.content;
@@ -348,37 +366,67 @@ impl Frame {
             c.h as f64 * scale_y
         ]);
         shot.meta["mapping_wh"] = json!([map.screen_w_pt, map.screen_h_pt]);
-        Ok(shot)
+        shot
+    }
+
+    pub fn screenshot_cached(&self, size: Size, side: u32) -> Option<Shot> {
+        if side != 1024 {
+            return None;
+        }
+        self.common
+            .get()
+            .cloned()
+            .map(|shot| self.attach_meta(shot, size))
+    }
+
+    pub fn screenshot(&self, size: Size, side: u32) -> Result<Shot> {
+        ensure!((128..=2160).contains(&side), "max_side must be 128..2160");
+        let shot = if side == 1024 {
+            if self.common.get().is_none() {
+                let _ = self.common.set(self.encode(side)?);
+            }
+            self.common.get().unwrap().clone()
+        } else {
+            self.encode(side)?
+        };
+        Ok(self.attach_meta(shot, size))
     }
 
     fn encode(&self, side: u32) -> Result<Shot> {
         let (w, h) = self.rgb.dimensions();
-        let scaled;
-        let rgb = if w.max(h) > side {
-            let (dw, dh) = ((side * w / w.max(h)).max(1), (side * h / w.max(h)).max(1));
-            let src = TypedImageRef::<U8x3>::from_buffer(w, h, self.rgb.as_raw())?;
-            let mut pixels = vec![0; dw as usize * dh as usize * 3];
-            let mut dst = TypedImage::<U8x3>::from_buffer(dw, dh, &mut pixels)?;
-            let options =
-                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
-            Resizer::new().resize_typed(&src, &mut dst, &options)?;
-            scaled = RgbImage::from_raw(dw, dh, pixels).unwrap();
-            &scaled
-        } else {
-            &*self.rgb
-        };
-        let mut bytes = Vec::new();
-        jpeg_encoder::Encoder::new(&mut bytes, 87).encode(
-            rgb.as_raw(),
-            rgb.width() as u16,
-            rgb.height() as u16,
-            jpeg_encoder::ColorType::Rgb,
-        )?;
-        Ok(Shot {
-            data: STANDARD.encode(bytes),
-            meta: json!({
-                "seq":self.seq,"epoch":self.epoch,"width":rgb.width(),"height":rgb.height()
-            }),
+        ENCODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let EncodeScratch {
+                resizer,
+                pixels,
+                jpeg,
+            } = &mut *scratch;
+            let (out_w, out_h, raw_rgb): (u32, u32, &[u8]) = if w.max(h) > side {
+                let (dw, dh) = ((side * w / w.max(h)).max(1), (side * h / w.max(h)).max(1));
+                let len = dw as usize * dh as usize * 3;
+                pixels.resize(len, 0);
+                let src = TypedImageRef::<U8x3>::from_buffer(w, h, self.rgb.as_raw())?;
+                let mut dst = TypedImage::<U8x3>::from_buffer(dw, dh, pixels)?;
+                let options =
+                    ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+                resizer.resize_typed(&src, &mut dst, &options)?;
+                (dw, dh, pixels.as_slice())
+            } else {
+                (w, h, self.rgb.as_raw().as_slice())
+            };
+            jpeg.clear();
+            jpeg_encoder::Encoder::new(&mut *jpeg, 87).encode(
+                raw_rgb,
+                out_w as u16,
+                out_h as u16,
+                jpeg_encoder::ColorType::Rgb,
+            )?;
+            Ok(Shot {
+                data: STANDARD.encode(&*jpeg),
+                meta: json!({
+                    "seq":self.seq,"epoch":self.epoch,"width":out_w,"height":out_h
+                }),
+            })
         })
     }
 }

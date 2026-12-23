@@ -79,13 +79,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for dir in [self.dir(), self.0.join("iphone-mcp")] {
-            for filename in ["motion.toml", "config.toml"] {
-                let _ = fs::remove_file(dir.join(filename));
-            }
-            let _ = fs::remove_dir(dir);
-        }
-        let _ = fs::remove_dir(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -284,5 +278,67 @@ fn stream_change_and_stale_frames_are_rejected_before_press() -> Result<()> {
     assert!(frames::source(guard.clone()).latest().is_err());
     assert!(guard.before_send("press left").is_err());
     assert!(guard.before_send("release left").is_ok());
+    Ok(())
+}
+
+#[test]
+fn multi_resolution_profiles_persist_hot_switch_and_suggest_from_frame() -> Result<()> {
+    let f = Fixture::new();
+    let p_pro = MotionConfig {
+        screen: Screen { w: 393.0, h: 852.0 },
+        calibrated: true,
+        ..Default::default()
+    };
+    let p_plus = MotionConfig {
+        screen: Screen { w: 430.0, h: 932.0 },
+        calibrated: true,
+        ..Default::default()
+    };
+    profile::save(&f.dir(), &p_pro)?;
+    profile::save(&f.dir(), &p_plus)?;
+
+    let list = list_profiles(&f.dir());
+    assert_eq!(list.len(), 2);
+    assert!(list
+        .iter()
+        .any(|p| p.width == 393 && p.height == 852 && p.calibrated));
+    assert!(list
+        .iter()
+        .any(|p| p.width == 430 && p.height == 932 && p.calibrated));
+
+    let c = f.controller();
+    let rig = Rig::default();
+    let initial = rig.connect(&c, |_| {})?;
+    assert_eq!(initial["width"], 430);
+    assert_eq!(initial["height"], 932);
+    assert_eq!(initial["calibrated"], true);
+
+    // Hot-switch to another calibrated phone resolution without disconnecting.
+    let switched = c.set_screen_size(393, 852)?;
+    assert_eq!(switched["width"], 393);
+    assert_eq!(switched["height"], 852);
+    assert_eq!(switched["calibrated"], true);
+
+    // Hot-switch to an uncalibrated resolution loads a clean profile without clobbering saved ones.
+    let uncal = c.set_screen_size(375, 667)?;
+    assert_eq!(uncal["width"], 375);
+    assert_eq!(uncal["height"], 667);
+    assert_eq!(uncal["calibrated"], false);
+
+    // Switching back restores the calibrated profile.
+    let back = c.set_screen_size(430, 932)?;
+    assert_eq!(back["calibrated"], true);
+
+    // Invalid dimensions (landscape or out of range) are rejected.
+    assert!(c.set_screen_size(932, 430).is_err());
+    assert!(c.set_screen_size(50, 500).is_err());
+
+    // Frame dimension auto-suggestion matches exact 2x/3x presets and non-standard screens.
+    let s1 = suggest_for_frame(&f.dir(), 1179, 2556).unwrap();
+    assert_eq!((s1.width, s1.height, s1.calibrated), (393, 852, true));
+    let s2 = suggest_for_frame(&f.dir(), 750, 1334).unwrap();
+    assert_eq!((s2.width, s2.height), (375, 667));
+    let s3 = suggest_for_frame(&f.dir(), 1080, 2400).unwrap();
+    assert_eq!((s3.width, s3.height), (360, 800));
     Ok(())
 }

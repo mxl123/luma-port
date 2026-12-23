@@ -180,6 +180,7 @@ async fn handshake_tools_and_access_boundaries() -> Result<()> {
         for name in [
             "status",
             "screen_info",
+            "set_screen_size",
             "stream_status",
             "screenshot",
             "tap",
@@ -204,6 +205,16 @@ async fn handshake_tools_and_access_boundaries() -> Result<()> {
             );
         }
         assert_eq!(text(&c.ok("screen_info", json!({}))?)?["width"], 414);
+        assert!(text(&c.ok("screen_info", json!({}))?)?["presets"].is_array());
+        assert_eq!(
+            c.call("set_screen_size", json!({"width":932,"height":430}))?["isError"],
+            true
+        );
+        let resized = text(&c.ok("set_screen_size", json!({"width":393,"height":852}))?)?;
+        assert_eq!(resized["width"], 393);
+        assert_eq!(resized["height"], 852);
+        assert_eq!(text(&c.ok("screen_info", json!({}))?)?["width"], 393);
+        c.ok("set_screen_size", json!({"width":414,"height":736}))?;
         assert_eq!(c.call("tap", json!({"x":100,"y":100}))?["isError"], true);
         assert_eq!(c.call("screenshot", json!({}))?["isError"], true);
         hub.video.publish(180, 320, vec![28; 180 * 320 * 3]);

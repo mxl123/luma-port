@@ -76,6 +76,8 @@ pub struct Desktop {
     fast: bool,
     device: Option<Value>,
     size: Size,
+    synced_size: Size,
+    profiles: Vec<crate::control::ProfileSummary>,
     preview: Option<TextureHandle>,
     seq: u64,
     pointer_down: Option<(Pos2, Instant, u64)>,
@@ -103,6 +105,8 @@ impl Desktop {
             ctx: cc.egui_ctx.clone(),
             hub,
             size: prefs.size,
+            synced_size: prefs.size,
+            profiles: Vec::new(),
             prefs,
             page: Page::Desk,
             server: None,
@@ -125,6 +129,7 @@ impl Desktop {
             #[cfg(debug_assertions)]
             debug_frame: 0,
         };
+        app.profiles = app.hub.control.profiles();
         app.start_mcp();
         app.start_air(&cc.egui_ctx);
         let settings_error = app.error.take();
@@ -242,6 +247,29 @@ impl Desktop {
             *hub.dimensions.write().unwrap() = size;
             Ok(Outcome::Connected(val, size))
         });
+    }
+
+    fn apply_size(&mut self, size: Size) {
+        self.size = size;
+        let hub = self.hub.clone();
+        let connected = self.device.is_some();
+        self.job("正在切换分辨率", move || {
+            let val = hub.control.set_screen_size(size.0, size.1)?;
+            *hub.dimensions.write().unwrap() = size;
+            if connected {
+                Ok(Outcome::Connected(val, size))
+            } else {
+                Ok(Outcome::Done(format!(
+                    "已切换坐标尺寸为 {} × {}",
+                    size.0, size.1
+                )))
+            }
+        });
+        if !connected {
+            self.synced_size = size;
+            self.prefs.size = size;
+            self.save();
+        }
     }
 
     fn disconnect(&mut self) {
@@ -373,13 +401,19 @@ impl Desktop {
                         }
                         Ok(Outcome::Connected(data, size)) => {
                             self.device = Some(data);
+                            self.size = size;
+                            self.synced_size = size;
                             self.prefs.size = size;
+                            self.profiles = self.hub.control.profiles();
                             self.save();
                             if prior == Some("正在标定，请勿移动指针") {
                                 self.toast("指针标定完成");
                             }
                         }
-                        Ok(Outcome::Disconnected) => self.device = None,
+                        Ok(Outcome::Disconnected) => {
+                            self.device = None;
+                            self.profiles = self.hub.control.profiles();
+                        }
                         Ok(Outcome::Board(info)) => {
                             if let Some(ip) = &info.ip {
                                 self.prefs.address = format!("{ip}:7777");
@@ -406,6 +440,15 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Keep UI size synced only when an MCP client changes screen size externally.
+        let hub_size = self.hub.size();
+        if hub_size != self.synced_size {
+            self.synced_size = hub_size;
+            self.size = hub_size;
+            self.prefs.size = hub_size;
+            self.profiles = self.hub.control.profiles();
+            self.save();
+        }
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(if self.task.is_some() {
             70

@@ -39,6 +39,7 @@ const POST_CLICK_PARK_SETTLE_MS: u64 = 80;
 
 pub struct Actions {
     desktop: bool,
+    route_verified_at: Option<Instant>,
     pub cfg: Config,
     pub config_dir: PathBuf,
     client: Client,
@@ -612,7 +613,7 @@ impl Actions {
             motion.adapt_online = motion.fast;
         }
         let state_dir = config::state_dir_for(&config_dir);
-        Self { desktop: false, cfg, config_dir, client, motion, frames, last_shot: None, last_shot_generation: None, gate: None, permit: None, state_dir, gate_pointer_err: None, fg: Default::default(), focus_policy: None, focus_detector: Box::new(focus::NoFocusDetector) }
+        Self { desktop: false, route_verified_at: None, cfg, config_dir, client, motion, frames, last_shot: None, last_shot_generation: None, gate: None, permit: None, state_dir, gate_pointer_err: None, fg: Default::default(), focus_policy: None, focus_detector: Box::new(focus::NoFocusDetector) }
     }
 
     /// Load `config.toml` + `motion.toml` from the config dir, open link lazily and frames now.
@@ -963,7 +964,11 @@ impl Actions {
             }
             gate::LineClass::Unknown | gate::LineClass::Diagnostic | gate::LineClass::Release => {}
         }
-        Ok(self.client.command(line)?)
+        let res = self.client.command(line);
+        if res.is_err() {
+            self.route_verified_at = None;
+        }
+        Ok(res?)
     }
 
     /// The board acknowledges motion after the last HID report. Avoid a second
@@ -971,9 +976,25 @@ impl Actions {
     pub fn configure_desktop_pointer(&mut self, open_loop: bool) {
         self.motion.forget();
         self.desktop = true;
+        self.route_verified_at = None;
         self.motion.report_ms = 0;
         self.motion.cfg.rehome_every_move = !open_loop;
         self.cfg.tap.closed_loop = !open_loop;
+    }
+
+    pub fn replace_motion_profile(&mut self, cfg: Config, motion: MotionConfig, open_loop: bool) {
+        let mut next = Motion::new(motion);
+        next.tuning = cfg.tap.tuning_for_server();
+        if cfg.humanize.enabled {
+            next.human = Some(Humanizer::new(cfg.humanize.clone()));
+        }
+        if self.frames.is_some() && cfg.vision.source.is_live() {
+            next.fast = cfg.vision.detector.ring.is_some();
+            next.adapt_online = next.fast;
+        }
+        self.cfg = cfg;
+        self.motion = next;
+        self.configure_desktop_pointer(open_loop);
     }
 
     pub fn motion(&self) -> &Motion {
@@ -993,7 +1014,9 @@ impl Actions {
     }
 
     pub fn status(&mut self) -> Result<Status> {
-        Ok(self.client.status()?)
+        let s = self.client.status()?;
+        self.route_verified_at = s.has_route().then(Instant::now);
+        Ok(s)
     }
 
     pub fn version(&mut self) -> Result<String> {
@@ -1019,14 +1042,23 @@ impl Actions {
 
     /// Fail early with a clear message if no output route exists.
     fn require_route(&mut self) -> Result<()> {
+        if self.desktop
+            && self
+                .route_verified_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            return Ok(());
+        }
         let s = self.client.status()?;
         if !s.has_route() {
+            self.route_verified_at = None;
             bail!(
                 "no output route to the iPhone (ble={} usb_out={}): pair/reconnect the board over Bluetooth first",
                 s.get("ble").unwrap_or("?"),
                 s.get("usb_out").unwrap_or("?")
             );
         }
+        self.route_verified_at = Some(Instant::now());
         Ok(())
     }
 
@@ -1333,7 +1365,9 @@ impl Actions {
         let pre_click = self.cfg.tap.pre_click_ms;
         let pre_click = self.motion.human.as_mut().filter(|h| h.active()).map_or(pre_click, |h| h.pre_click_ms(pre_click));
         let t_pre = Instant::now();
-        std::thread::sleep(Duration::from_millis(pre_click));
+        if pre_click > 0 {
+            std::thread::sleep(Duration::from_millis(pre_click));
+        }
         let pre_click_ms = iphone_mcp_motion::timing::ms(t_pre.elapsed());
         // Last-moment check with what was actually observed (the page may have changed and the
         // pointer may not be where we aimed). A blind nudge has no observation: the gate gets the
