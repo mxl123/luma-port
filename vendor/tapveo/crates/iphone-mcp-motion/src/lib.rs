@@ -1384,6 +1384,31 @@ impl Motion {
     /// |moved| / |counts|. Two repetitions per axis, averaged.
     fn calibrate_live(&mut self, io: &mut dyn MouseIo, fb: &mut dyn CursorFeedback, magnitudes: &[u8]) -> Result<Vec<CalibSample>> {
         let scr = self.cfg.screen;
+        let locate_or_wake = |this: &mut Self, io: &mut dyn MouseIo, fb: &mut dyn CursorFeedback| -> Result<Option<Point>> {
+            if let Some(p) = fb.locate_stable(None, None)? {
+                return Ok(Some(p));
+            }
+            // iOS hides an idle pointer after a few seconds; send a tiny no-button wiggle to wake it.
+            this.pace_to(io, 5)?;
+            io.move_rel(5, 0)?;
+            io.move_rel(-5, 0)?;
+            fb.locate_stable(None, Some(std::time::SystemTime::now()))
+        };
+        // If the pointer starts near the top (Dynamic Island / status bar, e.g. right after
+        // pointer_home), nudge it down into open screen area before probing X.
+        if let Some(start) = locate_or_wake(self, io, fb)? {
+            if start.y < 120.0 {
+                self.pace_to(io, 10)?;
+                for _ in 0..4 {
+                    io.move_rel(0, 80)?;
+                    if let Some(p) = fb.locate_stable(None, Some(std::time::SystemTime::now()))? {
+                        if p.y >= 140.0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut samples = Vec::new();
         let mut g_est = 0.3f64;
         for &m in magnitudes {
@@ -1398,7 +1423,8 @@ impl Motion {
                 let mut gains = Vec::new();
                 let mut last = (0i32, 0f64);
                 for _rep in 0..2 {
-                    let Some(p0) = fb.locate_stable(None, None)? else { bail!("calibration: pointer not found (mag {m}, {axis:?})") };
+                    let Some(p0) = locate_or_wake(self, io, fb)? else { bail!("calibration: pointer not found (mag {m}, {axis:?})") };
+                    self.pace_to(io, m)?;
                     let dir = if comp(p0) < span / 2.0 { 1.0 } else { -1.0 };
                     let room = if dir > 0.0 { span - 40.0 - comp(p0) } else { comp(p0) - 40.0 };
                     let travel = 110.0f64.min(room).max(25.0);
