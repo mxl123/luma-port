@@ -33,6 +33,32 @@ use tokio::sync::watch;
 pub type Size = (u32, u32);
 type Packet = Option<Arc<Frame>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkHealth {
+    #[default]
+    Good,
+    Fair,
+    Poor,
+}
+
+impl NetworkHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Good => "good",
+            Self::Fair => "fair",
+            Self::Poor => "poor",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Good => "网络良好",
+            Self::Fair => "网络一般",
+            Self::Poor => "网络较弱",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Video {
     tx: watch::Sender<Packet>,
@@ -46,8 +72,13 @@ struct Clock {
     epoch: u64,
     seq: u64,
     samples: u32,
+    bytes: usize,
+    max_gap_ms: u32,
+    last_at: Option<Instant>,
     since: Option<Instant>,
     fps: f32,
+    bitrate_mbps: f32,
+    health: NetworkHealth,
 }
 
 pub struct Frame {
@@ -57,6 +88,8 @@ pub struct Frame {
     pub time: SystemTime,
     pub at: Instant,
     pub fps: f32,
+    pub bitrate_mbps: f32,
+    pub health: NetworkHealth,
     common: OnceLock<Shot>,
 }
 
@@ -176,22 +209,61 @@ impl Video {
         true
     }
 
+    #[cfg(test)]
     pub fn publish(&self, w: u32, h: u32, pixels: Vec<u8>) {
+        let _ = self.publish_with_bytes(w, h, pixels, 0);
+    }
+
+    /// Publish a decoded frame along with its compressed payload byte count.
+    /// Returns `Some((health, active_motion))` at the end of each ~1 s measurement window.
+    pub fn publish_with_bytes(
+        &self,
+        w: u32,
+        h: u32,
+        pixels: Vec<u8>,
+        encoded_bytes: usize,
+    ) -> Option<(NetworkHealth, bool)> {
         if w == 0 || h == 0 || w > 8192 || h > 8192 || pixels.len() != w as usize * h as usize * 3 {
-            return;
+            return None;
         }
-        let Some(rgb) = RgbImage::from_raw(w, h, pixels) else {
-            return;
-        };
+        let rgb = RgbImage::from_raw(w, h, pixels)?;
         let mut c = self.clock.lock().unwrap();
         let at = Instant::now();
+        if let Some(prev) = c.last_at {
+            let gap_ms = at.duration_since(prev).as_millis().min(u32::MAX as u128) as u32;
+            // Gaps > 900 ms mean the iPhone screen was static/idle, not network jitter.
+            if gap_ms < 900 {
+                c.max_gap_ms = c.max_gap_ms.max(gap_ms);
+            }
+        }
+        c.last_at = Some(at);
         c.seq += 1;
         c.samples += 1;
+        c.bytes = c.bytes.saturating_add(encoded_bytes);
+
+        let mut window_sample = None;
         let dt = at.duration_since(*c.since.get_or_insert(at)).as_secs_f32();
         if dt >= 1. {
-            c.fps = (c.samples - 1) as f32 / dt;
+            let fps = (c.samples - 1) as f32 / dt;
+            let bitrate_mbps = (c.bytes as f32 * 8.0) / (dt * 1_000_000.0);
+            let active_motion = c.samples >= 6;
+            let health = if !active_motion {
+                c.health
+            } else if c.max_gap_ms >= 350 || fps < 12.0 {
+                NetworkHealth::Poor
+            } else if c.max_gap_ms >= 180 || fps < 22.0 {
+                NetworkHealth::Fair
+            } else {
+                NetworkHealth::Good
+            };
+            c.fps = fps;
+            c.bitrate_mbps = bitrate_mbps;
+            c.health = health;
             c.samples = 1;
+            c.bytes = 0;
+            c.max_gap_ms = 0;
             c.since = Some(at);
+            window_sample = Some((health, active_motion));
         }
         let frame = Some(Arc::new(Frame {
             rgb: Arc::new(rgb),
@@ -200,6 +272,8 @@ impl Video {
             at,
             time: SystemTime::now(),
             fps: c.fps,
+            bitrate_mbps: c.bitrate_mbps,
+            health: c.health,
             common: OnceLock::new(),
         }));
         if c.waiting {
@@ -207,6 +281,7 @@ impl Video {
         } else {
             self.tx.send_replace(frame);
         }
+        window_sample
     }
 
     pub fn latest(&self) -> Result<Arc<Frame>> {
@@ -224,7 +299,9 @@ impl Video {
         match self.latest() {
             Ok(f) => json!({"connected":true, "seq":f.seq, "epoch":f.epoch,
                 "width": f.rgb.width(), "height": f.rgb.height(), "age_ms": f.at.elapsed().as_millis(),
-                "fps": if f.at.elapsed().as_secs() > 1 {0.} else {f.fps}}),
+                "fps": if f.at.elapsed().as_secs() > 1 {0.} else {f.fps},
+                "bitrate_mbps": if f.at.elapsed().as_secs() > 1 {0.} else {f.bitrate_mbps},
+                "network_health": f.health.as_str()}),
             Err(_) => json!({"connected":false}),
         }
     }

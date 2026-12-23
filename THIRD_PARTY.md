@@ -10,7 +10,7 @@ LumaPort 自有代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。�
 
 ## 投屏和解码
 
-LumaPort 使用 [shairplay 0.13.0](https://crates.io/crates/shairplay/0.13.0) 接收视频。上游声明为 `LGPL-3.0-or-later`，仓库附有 [LGPL 第 3 版原文](licenses/LGPL-3.0.txt)和 [GPL 第 3 版原文](LICENSE)。
+LumaPort 使用随仓库本地修改并打包在 `vendor/shairplay` 中的 [shairplay 0.13.0](https://crates.io/crates/shairplay/0.13.0) 接收视频（补充了旧版屏幕镜像 `POST /pair-setup-pin` 配对码认证、设备型号上报及自适应显示分辨率配置）。上游声明为 `LGPL-3.0-or-later`，仓库附有 [LGPL 第 3 版原文](licenses/LGPL-3.0.txt)和 [GPL 第 3 版原文](LICENSE)。
 
 上游在[视频组件来源说明](https://github.com/metaneutrons/shairplay-rust/blob/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2/docs/fairplay-provenance.md)中记录了早期版本与 GPL-3.0 项目 playfair 的关系，并说明重写后的实现仍存在来源方面的不确定性。此版本的 [Cargo 功能定义](https://github.com/metaneutrons/shairplay-rust/blob/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2/Cargo.toml)中，LumaPort 使用的 `video` 会启用 `fairplay`。即使关闭默认功能，保留 `video` 也会引入它。
 

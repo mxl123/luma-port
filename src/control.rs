@@ -22,8 +22,8 @@ use serde_json::{json, Value};
 
 use frames::{FrameReader, Guard, Snapshot};
 pub use profile::{
-    default_size, list_profiles, suggest_for_frame, valid_size, ProfileSummary, SizeSuggestion,
-    PHONE_PRESETS,
+    default_size, list_profiles, preset_label, suggest_for_frame, suggest_for_model,
+    ProfileSummary, SizeSuggestion, PHONE_PRESETS,
 };
 
 pub enum Link {
@@ -133,6 +133,7 @@ impl Control {
         })
     }
 
+    #[cfg(test)]
     pub fn set_fast(&self, fast: bool) -> Result<()> {
         let mut state = self.try_lock()?;
         if fast != state.fast {
@@ -150,6 +151,10 @@ impl Control {
 
     pub fn suggest_size(&self, frame_w: u32, frame_h: u32) -> Option<SizeSuggestion> {
         suggest_for_frame(&self.dir, frame_w, frame_h)
+    }
+
+    pub fn suggest_for_model(&self, model: &str) -> Option<SizeSuggestion> {
+        suggest_for_model(&self.dir, model)
     }
 
     pub fn set_screen_size(&self, width: u32, height: u32) -> Result<Value> {

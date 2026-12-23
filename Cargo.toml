@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = { version = "4.7", default-features = false }
 sha2 = "0.10"
-shairplay = { version = "=0.13.0", features = ["video"] }
+shairplay = { path = "vendor/shairplay", features = ["video"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
 espflash = { version = "=4.7.0", default-features = false, features = ["serialport"] }
 iphone-mcp-link = { path = "vendor/tapveo/crates/iphone-mcp-link" }

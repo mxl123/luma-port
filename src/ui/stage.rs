@@ -63,6 +63,7 @@ fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
 impl Desktop {
     pub(super) fn stage(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
+        self.stage_rect = Some(area);
         let (frame, waiting) = self.hub.video.preview();
         let pending = frame.as_ref().filter(|_| waiting).map(|f| f.epoch);
         let live = frame.is_some();
@@ -86,7 +87,13 @@ impl Desktop {
             }
             let original = vec2(dims.0 as f32, dims.1 as f32);
             let scale = (view.width() / original.x).min(view.height() / original.y);
-            let image = Rect::from_center_size(view.center(), original * scale);
+            let raw_image = Rect::from_center_size(view.center(), original * scale);
+            let ppp = ui.ctx().pixels_per_point().max(1.0);
+            let snap = |v: f32| (v * ppp).round() / ppp;
+            let image = Rect::from_min_max(
+                pos2(snap(raw_image.min.x), snap(raw_image.min.y)),
+                pos2(snap(raw_image.max.x), snap(raw_image.max.y)),
+            );
             if let Some(tex) = &self.preview {
                 p.image(
                     tex.id(),
@@ -168,16 +175,36 @@ impl Desktop {
                     } else {
                         f.fps
                     };
+                    let net_color = match f.health {
+                        crate::video::NetworkHealth::Good => c.online,
+                        crate::video::NetworkHealth::Fair => Color32::from_rgb(245, 176, 45),
+                        crate::video::NetworkHealth::Poor => c.error,
+                    };
                     ui.add_space(8.);
-                    dot(ui, c.online);
-                    let detail =
-                        format!("{} × {}    {:.0} fps", f.rgb.width(), f.rgb.height(), fps);
-                    ui.colored_label(c.secondary, detail)
-                        .on_hover_text(if self.device.is_some() {
-                            "在画面中单击、长按或拖动"
-                        } else {
-                            "连接控制板后即可操作"
-                        });
+                    dot(ui, net_color);
+                    let detail = format!(
+                        "{} × {}   ·   {:.0} fps   ·   {}",
+                        f.rgb.width(),
+                        f.rgb.height(),
+                        fps,
+                        f.health.label()
+                    );
+                    let tip = if self.device.is_some() {
+                        format!(
+                            "在画面中单击、长按或拖动 · 码率 {:.1} Mbps · 画质{}（{}）",
+                            f.bitrate_mbps,
+                            self.display.mode().label(),
+                            self.display.tier().label()
+                        )
+                    } else {
+                        format!(
+                            "连接控制板后即可操作 · 码率 {:.1} Mbps · 画质{}（{}）",
+                            f.bitrate_mbps,
+                            self.display.mode().label(),
+                            self.display.tier().label()
+                        )
+                    };
+                    ui.colored_label(c.secondary, detail).on_hover_text(tip);
                 } else if self.stop.is_some() && !self.compatibility {
                     let label = if self.pin_visible {
                         format!("配对码   {}    隐藏", self.prefs.pin)
@@ -241,6 +268,21 @@ impl Desktop {
                     "免配对码，仅限可信局域网，每次投屏需确认",
                     FontId::proportional(13.),
                     c.secondary,
+                );
+            } else if self.pin_visible {
+                let spaced: String = self
+                    .prefs
+                    .pin
+                    .chars()
+                    .map(|ch| ch.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                p.text(
+                    center + vec2(0., 88.),
+                    Align2::CENTER_CENTER,
+                    spaced,
+                    heading(30.),
+                    c.accent,
                 );
             }
         } else if !closing {

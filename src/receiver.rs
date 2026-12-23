@@ -1,17 +1,187 @@
 //! AirPlay screen mirroring. The socket tasks and the H.264 decoder live outside
 //! the MCP runtime. No video window, local video socket or JPEG re-encode.
 
+use crate::video::NetworkHealth;
 use anyhow::{ensure, Context, Result};
 use openh264::{decoder::Decoder, formats::YUVSource};
 use shairplay::{
-    AudioFormat, AudioHandler, AudioSession, PacketKind, RaopServer, VideoHandler, VideoPacket,
-    VideoSession,
+    AudioFormat, AudioHandler, AudioSession, DisplayConfig, PacketKind, RaopServer, VideoHandler,
+    VideoPacket, VideoSession,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::sync::oneshot;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityMode {
+    #[default]
+    Auto,
+    High,
+    Balanced,
+    Smooth,
+}
+
+impl QualityMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::High => "超清",
+            Self::Balanced => "均衡",
+            Self::Smooth => "流畅",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityTier {
+    /// 1920x1920 @ 60fps: portrait iPhones stream at ~886x1920, landscape at 1920x886.
+    High,
+    /// 1920x1440 @ 45fps: portrait ~664x1440, balanced sharpness and bandwidth.
+    Balanced,
+    /// 1280x1080 @ 30fps: low-bandwidth fallback for congested Wi-Fi.
+    Smooth,
+}
+
+impl QualityTier {
+    pub const fn spec(self) -> (u32, u32, u32) {
+        match self {
+            Self::High => (1920, 1920, 60),
+            Self::Balanced => (1920, 1440, 45),
+            Self::Smooth => (1280, 1080, 30),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::High => "超清",
+            Self::Balanced => "均衡",
+            Self::Smooth => "流畅",
+        }
+    }
+
+    const fn step_down(self) -> Self {
+        match self {
+            Self::High => Self::Balanced,
+            Self::Balanced | Self::Smooth => Self::Smooth,
+        }
+    }
+
+    const fn step_up(self) -> Self {
+        match self {
+            Self::Smooth => Self::Balanced,
+            Self::Balanced | Self::High => Self::High,
+        }
+    }
+}
+
+struct AdaptiveState {
+    mode: QualityMode,
+    tier: QualityTier,
+    poor_streak: u8,
+    good_streak: u8,
+}
+
+/// Manages AirPlay advertised display resolution and adapts to measured network health.
+pub struct AdaptiveDisplay {
+    config: Arc<DisplayConfig>,
+    state: Mutex<AdaptiveState>,
+}
+
+impl AdaptiveDisplay {
+    pub fn new(mode: QualityMode) -> Self {
+        let tier = match mode {
+            QualityMode::Auto | QualityMode::High => QualityTier::High,
+            QualityMode::Balanced => QualityTier::Balanced,
+            QualityMode::Smooth => QualityTier::Smooth,
+        };
+        let (w, h, fps) = tier.spec();
+        Self {
+            config: Arc::new(DisplayConfig::new(w, h, fps)),
+            state: Mutex::new(AdaptiveState {
+                mode,
+                tier,
+                poor_streak: 0,
+                good_streak: 0,
+            }),
+        }
+    }
+
+    pub fn display_config(&self) -> Arc<DisplayConfig> {
+        self.config.clone()
+    }
+
+    pub fn mode(&self) -> QualityMode {
+        self.state.lock().unwrap().mode
+    }
+
+    pub fn tier(&self) -> QualityTier {
+        self.state.lock().unwrap().tier
+    }
+
+    pub fn set_mode(&self, mode: QualityMode) {
+        let mut s = self.state.lock().unwrap();
+        s.mode = mode;
+        s.poor_streak = 0;
+        s.good_streak = 0;
+        s.tier = match mode {
+            QualityMode::Auto | QualityMode::High => QualityTier::High,
+            QualityMode::Balanced => QualityTier::Balanced,
+            QualityMode::Smooth => QualityTier::Smooth,
+        };
+        let (w, h, fps) = s.tier.spec();
+        self.config.set(w, h, fps);
+    }
+
+    /// Feed a 1-second network health observation. Returns `Some(new_tier)` when the
+    /// advertised target resolution tier changes under `QualityMode::Auto`.
+    pub fn observe_network(
+        &self,
+        health: NetworkHealth,
+        active_motion: bool,
+    ) -> Option<QualityTier> {
+        let mut s = self.state.lock().unwrap();
+        if s.mode != QualityMode::Auto || !active_motion {
+            return None;
+        }
+        let next = match health {
+            NetworkHealth::Poor => {
+                s.good_streak = 0;
+                s.poor_streak = s.poor_streak.saturating_add(1);
+                if s.poor_streak >= 4 {
+                    s.poor_streak = 0;
+                    s.tier.step_down()
+                } else {
+                    s.tier
+                }
+            }
+            NetworkHealth::Good => {
+                s.poor_streak = 0;
+                s.good_streak = s.good_streak.saturating_add(1);
+                if s.good_streak >= 12 {
+                    s.good_streak = 0;
+                    s.tier.step_up()
+                } else {
+                    s.tier
+                }
+            }
+            NetworkHealth::Fair => {
+                s.poor_streak = s.poor_streak.saturating_sub(1);
+                s.good_streak = s.good_streak.saturating_sub(1);
+                s.tier
+            }
+        };
+        if next != s.tier {
+            s.tier = next;
+            let (w, h, fps) = next.spec();
+            self.config.set(w, h, fps);
+            Some(next)
+        } else {
+            None
+        }
+    }
+}
 
 #[cfg(windows)]
 mod mf;
@@ -76,6 +246,8 @@ impl VideoDecoder {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Ready,
+    PinPrompt,
+    ClientInfo { model: String, name: String },
     Negotiating,
     WaitingVideo,
     Connected,
@@ -99,12 +271,13 @@ struct Output {
     active: Arc<AtomicBool>,
 }
 
-type FrameSink = dyn Fn(u32, u32, Vec<u8>) + Send + Sync;
+type FrameSink = dyn Fn(u32, u32, Vec<u8>, usize) + Send + Sync;
 
 pub async fn run(
     name: String,
     pin: Option<String>,
-    on_frame: impl Fn(u32, u32, Vec<u8>) + Send + Sync + 'static,
+    display: Arc<AdaptiveDisplay>,
+    on_frame: impl Fn(u32, u32, Vec<u8>, usize) + Send + Sync + 'static,
     on_status: impl Fn(Event) + Send + Sync + 'static,
     stop: oneshot::Receiver<()>,
 ) -> Result<()> {
@@ -120,7 +293,7 @@ pub async fn run(
                 status: Arc::new(on_status),
                 active: Arc::default(),
             });
-            let mut server = make_server(name, pin, output.clone())?;
+            let mut server = make_server(name, pin, display.display_config(), output.clone())?;
             server.start().await.context("无法启动 AirPlay 接收器")?;
             diagnostic("receiver ready");
             (output.status)(Event::Ready);
@@ -133,12 +306,20 @@ pub async fn run(
     .await?
 }
 
-fn make_server(name: String, pin: Option<String>, output: Arc<Output>) -> Result<RaopServer> {
+fn make_server(
+    name: String,
+    pin: Option<String>,
+    display: Arc<DisplayConfig>,
+    output: Arc<Output>,
+) -> Result<RaopServer> {
     ensure!(
         !name.trim().is_empty() && name.len() <= 50 && !name.contains(char::is_control),
         "投屏名称应为 1–50 字节"
     );
-    let mut builder = RaopServer::builder().name(name).port(47100);
+    let mut builder = RaopServer::builder()
+        .name(name)
+        .port(47100)
+        .display_config(display);
     if let Some(code) = pin {
         ensure!(
             code.len() == 4 && code.bytes().all(|b| b.is_ascii_digit()),
@@ -198,6 +379,17 @@ impl VideoHandler for Output {
             received_payload: false,
         })
     }
+
+    fn on_client_info(&self, model: &str, name: &str) {
+        (self.status)(Event::ClientInfo {
+            model: model.to_string(),
+            name: name.to_string(),
+        });
+    }
+
+    fn on_pin_prompt(&self) {
+        (self.status)(Event::PinPrompt);
+    }
 }
 
 struct Stream {
@@ -253,7 +445,7 @@ impl Stream {
                     diagnostic("first frame decoded");
                     (self.output.status)(Event::Connected);
                 }
-                (self.output.frame)(w, h, rgb);
+                (self.output.frame)(w, h, rgb, data.len());
                 self.reported = false;
             }
             PacketKind::HvcC => {

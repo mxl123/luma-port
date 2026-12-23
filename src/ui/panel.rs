@@ -140,150 +140,59 @@ impl Desktop {
             }
         });
         rule(ui);
-        ui.heading("指针");
-        let saved_profiles = self.profiles.clone();
-        let current_preset = crate::control::PHONE_PRESETS
-            .iter()
-            .find(|p| (p.width, p.height) == self.size)
-            .map(|p| format!("{} ({}×{})", p.label, p.width, p.height))
-            .unwrap_or_else(|| format!("自定义 ({}×{})", self.size.0, self.size.1));
-        ui.add_enabled_ui(idle, |ui| {
-            let mut picked: Option<Size> = None;
-            ComboBox::from_id_salt("phone_preset")
-                .width(ui.available_width())
-                .truncate()
-                .selected_text(current_preset)
-                .show_ui(ui, |ui| {
-                    for preset in crate::control::PHONE_PRESETS {
-                        let calibrated = saved_profiles.iter().any(|s| {
-                            s.width == preset.width && s.height == preset.height && s.calibrated
-                        });
-                        let text = if calibrated {
-                            format!(
-                                "{} ({}×{}) · 已标定",
-                                preset.label, preset.width, preset.height
-                            )
-                        } else {
-                            format!("{} ({}×{})", preset.label, preset.width, preset.height)
-                        };
-                        if ui
-                            .selectable_label(self.size == (preset.width, preset.height), text)
-                            .clicked()
-                        {
-                            picked = Some((preset.width, preset.height));
-                        }
-                    }
-                    for prof in &saved_profiles {
-                        if crate::control::PHONE_PRESETS
-                            .iter()
-                            .any(|p| p.width == prof.width && p.height == prof.height)
-                        {
-                            continue;
-                        }
-                        let text = if prof.calibrated {
-                            format!("自定义 ({}×{}) · 已标定", prof.width, prof.height)
-                        } else {
-                            format!("自定义 ({}×{})", prof.width, prof.height)
-                        };
-                        if ui
-                            .selectable_label(self.size == (prof.width, prof.height), text)
-                            .clicked()
-                        {
-                            picked = Some((prof.width, prof.height));
-                        }
-                    }
-                });
-            if let Some(next) = picked {
-                if next != self.size {
-                    self.apply_size(next);
-                }
-            }
-        });
         ui.horizontal(|ui| {
-            ui.label("竖屏坐标");
+            ui.heading("手机适配");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if connected && self.size != self.hub.size() {
-                    if ui
-                        .add_enabled(
-                            idle && crate::control::valid_size(self.size.0, self.size.1),
-                            Button::new("应用"),
-                        )
-                        .clicked()
-                    {
-                        self.apply_size(self.size);
+                let live_mirror = self.hub.video.latest().is_ok();
+                if let Some(data) = &self.device {
+                    if data["calibrated"] == true {
+                        note(ui, "已就绪");
+                        dot(ui, colors(ui).online);
+                    } else if self.task == Some("正在自动校准指针") {
+                        note(ui, "自动校准中");
+                    } else if live_mirror {
+                        note(ui, "待校准");
+                    } else {
+                        note(ui, "等待投屏");
                     }
+                } else if live_mirror {
+                    note(ui, "已投屏");
+                    dot(ui, colors(ui).online);
+                } else {
+                    note(ui, "自动识别");
                 }
-                ui.spacing_mut().interact_size.x = 64.;
-                ui.add_enabled(
-                    idle,
-                    DragValue::new(&mut self.size.1)
-                        .range(100..=4096)
-                        .suffix(" pt"),
-                );
-                ui.label("×");
-                ui.add_enabled(
-                    idle,
-                    DragValue::new(&mut self.size.0)
-                        .range(100..=4096)
-                        .suffix(" pt"),
-                );
             });
         });
-        if let Ok(frame) = self.hub.video.latest() {
-            let (fw, fh) = frame.rgb.dimensions();
-            if let Some(sug) = self.hub.control.suggest_size(fw, fh) {
-                let (sw, sh) = (fw.min(fh) as f64, fw.max(fh) as f64);
-                let cur_aspect = self.size.0 as f64 / self.size.1.max(1) as f64;
-                let frame_aspect = sw / sh.max(1.0);
-                if (cur_aspect / frame_aspect - 1.0).abs() > 0.02
-                    && (sug.width, sug.height) != self.size
-                {
-                    ui.horizontal(|ui| {
-                        note(
-                            ui,
-                            format!(
-                                "检测到投屏比例接近 {} ({}×{})",
-                                sug.label, sug.width, sug.height
-                            ),
-                        );
-                        if ui.add_enabled(idle, Button::new("切换")).clicked() {
-                            self.apply_size((sug.width, sug.height));
-                        }
-                    });
-                }
-            }
-        }
-        let hint = if self.fast {
-            "复用指针位置，偏移时请归零或切回视觉校正。"
+
+        let model_desc = self
+            .detected_model
+            .clone()
+            .or_else(|| {
+                crate::control::preset_label(self.size.0, self.size.1).map(str::to_string)
+            })
+            .unwrap_or_else(|| "自定义设备".into());
+        let mode_tag = if self.manual_size_override {
+            "手动尺寸"
         } else {
-            "在 iPhone 上开启辅助触控，将指针颜色设为红色。"
+            "自动适配"
         };
-        ui.horizontal(|ui| {
-            ui.label("定位方式");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(fast) = segments(
-                    ui,
-                    168.,
-                    self.fast,
-                    &[(false, "视觉校正"), (true, "快速估算")],
-                ) {
-                    match self.hub.control.set_fast(fast) {
-                        Ok(()) => self.fast = fast,
-                        Err(e) => self.error = Some(e.to_string()),
-                    }
-                }
-            });
-        })
-        .response
-        .on_hover_text(hint);
-        if !self.fast
-            && self
-                .device
-                .as_ref()
-                .is_some_and(|d| d["calibrated"] != true)
-        {
-            note(ui, hint);
+        ui.label(format!("{model_desc}  ({} × {})", self.size.0, self.size.1));
+        note(ui, format!("设备型号与指针标定均按投屏画面{mode_tag}"));
+
+        if let Some(warn) = self.auto_cal_note.clone() {
+            ui.colored_label(colors(ui).error, warn);
+            if ui
+                .add_enabled(
+                    idle && connected && self.hub.video.latest().is_ok() && !self.hub.control.paused(),
+                    Button::new("重新自动校准"),
+                )
+                .clicked()
+            {
+                self.auto_cal_note = None;
+                self.auto_calibrate();
+            }
         }
+
         let disabled_hint = if !connected {
             Some("请先连接控制板")
         } else if !idle {
@@ -296,24 +205,16 @@ impl Desktop {
             None
         };
         ui.add_enabled_ui(disabled_hint.is_none(), |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - ui.spacing().item_spacing.x * 2.) / 3.;
-                for (label, command, help) in [
-                    ("标定指针", "calibrate", "投屏后移动指针，测量移动距离"),
-                    ("指针归零", "pointer_home", "将指针移回原点"),
-                    ("回主屏幕", "home_screen", "返回 iPhone 主屏幕"),
-                ] {
-                    if ui
-                        .add(Button::new(label).min_size(vec2(width, 30.)))
-                        .on_hover_text(help)
-                        .on_disabled_hover_text(disabled_hint.unwrap_or_default())
-                        .clicked()
-                    {
-                        self.action(command, json!({}));
-                    }
-                }
-            });
+            if ui
+                .add(Button::new("回主屏幕").min_size(vec2(ui.available_width(), 30.)))
+                .on_hover_text("返回 iPhone 主屏幕")
+                .on_disabled_hover_text(disabled_hint.unwrap_or_default())
+                .clicked()
+            {
+                self.action("home_screen", json!({}));
+            }
         });
+
         rule(ui);
         self.endpoint(ui);
         if let Some(call) = self.hub.activity.lock().unwrap().front() {
@@ -326,6 +227,114 @@ impl Desktop {
                 ),
             );
         }
+
+        rule(ui);
+        CollapsingHeader::new("高级选项")
+            .default_open(false)
+            .show(ui, |ui| {
+                let current_mode = self.display.mode();
+                ui.label("投屏画质");
+                if let Some(next_mode) = segments(
+                    ui,
+                    ui.available_width(),
+                    current_mode,
+                    &[
+                        (receiver::QualityMode::Auto, "自动"),
+                        (receiver::QualityMode::High, "超清"),
+                        (receiver::QualityMode::Balanced, "均衡"),
+                        (receiver::QualityMode::Smooth, "流畅"),
+                    ],
+                ) {
+                    self.display.set_mode(next_mode);
+                    self.toast(format!(
+                        "画质模式已设为「{}」（下次投屏连接生效）",
+                        next_mode.label()
+                    ));
+                }
+                let (dw, dh, dfps) = self.display.tier().spec();
+                note(
+                    ui,
+                    format!(
+                        "当前上限 {}×{} @ {}fps，自动模式会随网络波动调节",
+                        dw, dh, dfps
+                    ),
+                );
+
+                ui.add_space(6.);
+                ui.add_enabled_ui(disabled_hint.is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                        if ui
+                            .add(Button::new("重新校准指针").min_size(vec2(width, 28.)))
+                            .on_hover_text("通常会自动完成，仅在指针明显偏移时手动触发")
+                            .clicked()
+                        {
+                            self.action("calibrate", json!({}));
+                        }
+                        if ui
+                            .add(Button::new("指针归零").min_size(vec2(width, 28.)))
+                            .on_hover_text("将指针移回屏幕左上角")
+                            .clicked()
+                        {
+                            self.action("pointer_home", json!({}));
+                        }
+                    });
+                });
+
+                ui.add_space(6.);
+                let saved_profiles = self.profiles.clone();
+                let current_preset = crate::control::PHONE_PRESETS
+                    .iter()
+                    .find(|p| (p.width, p.height) == self.size)
+                    .map(|p| format!("{} ({}×{})", p.label, p.width, p.height))
+                    .unwrap_or_else(|| format!("自定义 ({}×{})", self.size.0, self.size.1));
+                ui.label("手动覆盖设备尺寸");
+                ui.add_enabled_ui(idle, |ui| {
+                    let mut picked: Option<Size> = None;
+                    ComboBox::from_id_salt("phone_preset")
+                        .width(ui.available_width())
+                        .truncate()
+                        .selected_text(current_preset)
+                        .show_ui(ui, |ui| {
+                            for preset in crate::control::PHONE_PRESETS {
+                                let calibrated = saved_profiles.iter().any(|s| {
+                                    s.width == preset.width
+                                        && s.height == preset.height
+                                        && s.calibrated
+                                });
+                                let text = if calibrated {
+                                    format!(
+                                        "{} ({}×{}) · 已校准",
+                                        preset.label, preset.width, preset.height
+                                    )
+                                } else {
+                                    format!(
+                                        "{} ({}×{})",
+                                        preset.label, preset.width, preset.height
+                                    )
+                                };
+                                if ui
+                                    .selectable_label(
+                                        self.size == (preset.width, preset.height),
+                                        text,
+                                    )
+                                    .clicked()
+                                {
+                                    picked = Some((preset.width, preset.height));
+                                }
+                            }
+                        });
+                    if let Some(next) = picked {
+                        if next != self.size {
+                            self.apply_size(next, false);
+                        }
+                    }
+                    if self.manual_size_override && ui.button("恢复自动识别").clicked() {
+                        self.manual_size_override = false;
+                        self.auto_sized_epoch = None;
+                    }
+                });
+            });
     }
 
     fn board_page(&mut self, ui: &mut Ui) {

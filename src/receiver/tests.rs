@@ -10,7 +10,7 @@ fn output() -> (Arc<Output>, mpsc::Receiver<Event>, mpsc::Receiver<Image>) {
     (
         Arc::new(Output {
             status: Arc::new(move |event| events.send(event).unwrap()),
-            frame: Arc::new(move |w, h, bytes| frames.send((w, h, bytes)).unwrap()),
+            frame: Arc::new(move |w, h, bytes, _| frames.send((w, h, bytes)).unwrap()),
             active: Arc::default(),
         }),
         rx,
@@ -21,11 +21,20 @@ fn output() -> (Arc<Output>, mpsc::Receiver<Event>, mpsc::Receiver<Image>) {
 #[test]
 fn advertises_mirroring_and_pin_prompt() {
     let (output, _, _) = output();
-    let info = make_server("LumaPort".into(), Some("5837".into()), output.clone())
-        .unwrap()
-        .service_info();
+    let display = Arc::new(DisplayConfig::default());
+    let info = make_server(
+        "LumaPort".into(),
+        Some("5837".into()),
+        display.clone(),
+        output.clone(),
+    )
+    .unwrap()
+    .service_info();
     assert_eq!(info.airplay_name, "LumaPort");
-    assert!(info.airplay_txt.contains(&("flags".into(), "0x204".into())));
+    assert!(info.raop_txt.contains(&("sf".into(), "0x8C".into())));
+    assert!(info.raop_txt.contains(&("pw".into(), "true".into())));
+    assert!(info.airplay_txt.contains(&("pw".into(), "true".into())));
+    assert!(info.airplay_txt.contains(&("flags".into(), "0x4".into())));
     let features = info.airplay_txt.iter().find(|t| t.0 == "features").unwrap();
     let low = features
         .1
@@ -33,15 +42,93 @@ fn advertises_mirroring_and_pin_prompt() {
         .next()
         .unwrap()
         .trim_start_matches("0x");
-    assert_ne!(u32::from_str_radix(low, 16).unwrap() & (1 << 7), 0);
-    let compatible = make_server("LumaPort".into(), None, output.clone())
+    let low_bits = u32::from_str_radix(low, 16).unwrap();
+    assert_ne!(low_bits & (1 << 7), 0, "SupportsAirPlayScreen must be set");
+    assert_ne!(
+        low_bits & (1 << 27),
+        0,
+        "SupportsLegacyPairing must be set in PIN mode"
+    );
+
+    let compatible = make_server("LumaPort".into(), None, display.clone(), output.clone())
         .unwrap()
         .service_info();
-    assert!(compatible
+    assert!(compatible.airplay_txt.contains(&("flags".into(), "0x4".into())));
+    assert!(compatible.airplay_txt.contains(&("pw".into(), "false".into())));
+    assert!(compatible.raop_txt.contains(&("sf".into(), "0x4".into())));
+    let compat_features = compatible
         .airplay_txt
-        .contains(&("flags".into(), "0x4".into())));
-    assert!(compatible.airplay_txt.contains(features));
-    assert!(make_server("LumaPort".into(), Some("bad".into()), output).is_err());
+        .iter()
+        .find(|t| t.0 == "features")
+        .unwrap();
+    let compat_low = u32::from_str_radix(
+        compat_features
+            .1
+            .split(',')
+            .next()
+            .unwrap()
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap();
+    assert_ne!(compat_low & (1 << 7), 0);
+    assert_eq!(
+        compat_low & (1 << 27),
+        0,
+        "SupportsLegacyPairing must stay off in compatibility mode"
+    );
+    assert!(make_server("LumaPort".into(), Some("bad".into()), display, output).is_err());
+}
+
+#[test]
+fn adaptive_display_steps_down_and_recovers_with_hysteresis() {
+    let adaptive = AdaptiveDisplay::new(QualityMode::Auto);
+    assert_eq!(adaptive.tier(), QualityTier::High);
+    assert_eq!(adaptive.display_config().get(), (1920, 1920, 60));
+
+    // Idle poor observations never step down.
+    for _ in 0..10 {
+        assert_eq!(adaptive.observe_network(NetworkHealth::Poor, false), None);
+    }
+    assert_eq!(adaptive.tier(), QualityTier::High);
+
+    // 4 consecutive active poor windows step High -> Balanced.
+    for _ in 0..3 {
+        assert_eq!(adaptive.observe_network(NetworkHealth::Poor, true), None);
+    }
+    assert_eq!(
+        adaptive.observe_network(NetworkHealth::Poor, true),
+        Some(QualityTier::Balanced)
+    );
+    assert_eq!(adaptive.display_config().get(), (1920, 1440, 45));
+
+    // 4 more step Balanced -> Smooth.
+    for _ in 0..3 {
+        assert_eq!(adaptive.observe_network(NetworkHealth::Poor, true), None);
+    }
+    assert_eq!(
+        adaptive.observe_network(NetworkHealth::Poor, true),
+        Some(QualityTier::Smooth)
+    );
+    assert_eq!(adaptive.display_config().get(), (1280, 1080, 30));
+
+    // 12 consecutive active good windows recover Smooth -> Balanced.
+    for _ in 0..11 {
+        assert_eq!(adaptive.observe_network(NetworkHealth::Good, true), None);
+    }
+    assert_eq!(
+        adaptive.observe_network(NetworkHealth::Good, true),
+        Some(QualityTier::Balanced)
+    );
+    assert_eq!(adaptive.display_config().get(), (1920, 1440, 45));
+
+    // Manual override pins the tier and ignores auto observations.
+    adaptive.set_mode(QualityMode::High);
+    assert_eq!(adaptive.display_config().get(), (1920, 1920, 60));
+    for _ in 0..10 {
+        assert_eq!(adaptive.observe_network(NetworkHealth::Poor, true), None);
+    }
+    assert_eq!(adaptive.tier(), QualityTier::High);
 }
 
 #[test]

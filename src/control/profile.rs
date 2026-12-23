@@ -168,6 +168,77 @@ pub fn list_profiles(dir: &Path) -> Vec<ProfileSummary> {
     out
 }
 
+pub fn preset_label(width: u32, height: u32) -> Option<&'static str> {
+    PHONE_PRESETS
+        .iter()
+        .find(|p| p.width == width && p.height == height)
+        .map(|p| p.label)
+}
+
+/// Map an Apple hardware model identifier reported during AirPlay SETUP (e.g. `"iPhone17,2"`)
+/// to its exact portrait logical point dimensions and friendly model name.
+pub fn suggest_for_model(dir: &Path, model: &str) -> Option<SizeSuggestion> {
+    let (label, width, height) = match model.trim() {
+        // 375 x 667 (2x)
+        "iPhone10,1" | "iPhone10,4" => ("iPhone 8", 375, 667),
+        "iPhone12,8" => ("iPhone SE (第 2 代)", 375, 667),
+        "iPhone14,6" => ("iPhone SE (第 3 代)", 375, 667),
+        // 414 x 736 (3x)
+        "iPhone10,2" | "iPhone10,5" => ("iPhone 8 Plus", 414, 736),
+        // 375 x 812 (3x)
+        "iPhone10,3" | "iPhone10,6" => ("iPhone X", 375, 812),
+        "iPhone11,2" => ("iPhone XS", 375, 812),
+        "iPhone12,3" => ("iPhone 11 Pro", 375, 812),
+        "iPhone13,1" => ("iPhone 12 mini", 375, 812),
+        "iPhone14,4" => ("iPhone 13 mini", 375, 812),
+        // 414 x 896
+        "iPhone11,4" | "iPhone11,6" => ("iPhone XS Max", 414, 896),
+        "iPhone11,8" => ("iPhone XR", 414, 896),
+        "iPhone12,1" => ("iPhone 11", 414, 896),
+        "iPhone12,5" => ("iPhone 11 Pro Max", 414, 896),
+        // 390 x 844 (3x)
+        "iPhone13,2" => ("iPhone 12", 390, 844),
+        "iPhone13,3" => ("iPhone 12 Pro", 390, 844),
+        "iPhone14,2" => ("iPhone 13 Pro", 390, 844),
+        "iPhone14,5" => ("iPhone 13", 390, 844),
+        "iPhone14,7" => ("iPhone 14", 390, 844),
+        "iPhone17,5" => ("iPhone 16e", 390, 844),
+        // 428 x 926 (3x)
+        "iPhone13,4" => ("iPhone 12 Pro Max", 428, 926),
+        "iPhone14,3" => ("iPhone 13 Pro Max", 428, 926),
+        "iPhone14,8" => ("iPhone 14 Plus", 428, 926),
+        // 393 x 852 (3x)
+        "iPhone15,2" => ("iPhone 14 Pro", 393, 852),
+        "iPhone15,4" => ("iPhone 15", 393, 852),
+        "iPhone16,1" => ("iPhone 15 Pro", 393, 852),
+        "iPhone17,3" => ("iPhone 16", 393, 852),
+        // 430 x 932 (3x)
+        "iPhone15,3" => ("iPhone 14 Pro Max", 430, 932),
+        "iPhone15,5" => ("iPhone 15 Plus", 430, 932),
+        "iPhone16,2" => ("iPhone 15 Pro Max", 430, 932),
+        "iPhone17,4" => ("iPhone 16 Plus", 430, 932),
+        // 402 x 874 (3x)
+        "iPhone17,1" => ("iPhone 16 Pro", 402, 874),
+        "iPhone18,1" => ("iPhone 17 Pro", 402, 874),
+        "iPhone18,3" => ("iPhone 17", 402, 874),
+        // 420 x 912 (3x)
+        "iPhone18,4" => ("iPhone Air", 420, 912),
+        // 440 x 956 (3x)
+        "iPhone17,2" => ("iPhone 16 Pro Max", 440, 956),
+        "iPhone18,2" => ("iPhone 17 Pro Max", 440, 956),
+        _ => return None,
+    };
+    let calibrated = list_profiles(dir)
+        .iter()
+        .any(|p| p.width == width && p.height == height && p.calibrated);
+    Some(SizeSuggestion {
+        width,
+        height,
+        label: label.to_string(),
+        calibrated,
+    })
+}
+
 pub fn suggest_for_frame(dir: &Path, frame_w: u32, frame_h: u32) -> Option<SizeSuggestion> {
     if frame_w == 0 || frame_h == 0 {
         return None;

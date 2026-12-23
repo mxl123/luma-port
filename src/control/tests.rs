@@ -370,3 +370,19 @@ fn snapped_ios_pointer_outline_is_detected_and_solid_red_icons_ignored() {
     let (cx, cy) = map.px_to_pt(hits[0].x_px, hits[0].y_px);
     assert!((cx - 356.0).abs() < 4.0 && (cy - 854.0).abs() < 4.0);
 }
+
+#[test]
+fn maps_apple_model_identifiers_to_exact_portrait_logical_sizes() {
+    let f = Fixture::new();
+    let pm16 = suggest_for_model(&f.dir(), "iPhone17,2").unwrap();
+    assert_eq!((pm16.width, pm16.height), (440, 956));
+    assert_eq!(pm16.label, "iPhone 16 Pro Max");
+
+    let pro14 = suggest_for_model(&f.dir(), "iPhone15,2").unwrap();
+    assert_eq!((pro14.width, pro14.height), (393, 852));
+
+    let ip13 = suggest_for_model(&f.dir(), "iPhone14,5").unwrap();
+    assert_eq!((ip13.width, ip13.height), (390, 844));
+
+    assert!(suggest_for_model(&f.dir(), "UnknownDevice1,1").is_none());
+}
