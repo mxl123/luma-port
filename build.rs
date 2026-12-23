@@ -38,6 +38,17 @@ fn main() {
         }
     }
     fs::write(out.join("icon.rgba"), &rgba).unwrap();
+    #[cfg(target_os = "macos")]
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
+        println!("cargo:rerun-if-changed=src/receiver/vt.c");
+        cc::Build::new()
+            .opt_level(3)
+            .file("src/receiver/vt.c")
+            .compile("luma_vt");
+        for framework in ["VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
         println!("cargo:rerun-if-changed=src/receiver/mf.cpp");

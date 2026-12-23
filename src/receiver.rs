@@ -15,10 +15,14 @@ use tokio::sync::oneshot;
 
 #[cfg(windows)]
 mod mf;
+#[cfg(target_os = "macos")]
+mod vt;
 
 enum VideoDecoder {
     #[cfg(windows)]
     Windows(mf::Decoder),
+    #[cfg(target_os = "macos")]
+    Mac(vt::Decoder),
     Software(Decoder),
 }
 
@@ -31,6 +35,11 @@ impl VideoDecoder {
             diagnostic("Windows Media Foundation");
             return Ok(Self::Windows(decoder));
         }
+        #[cfg(target_os = "macos")]
+        if let Ok(decoder) = vt::Decoder::new(config) {
+            diagnostic("Apple VideoToolbox");
+            return Ok(Self::Mac(decoder));
+        }
         diagnostic("OpenH264");
         let mut decoder = Decoder::new()?;
         decoder.decode(config)?;
@@ -41,6 +50,8 @@ impl VideoDecoder {
         match self {
             #[cfg(windows)]
             Self::Windows(decoder) => Ok(decoder.decode(data)?.map(|frame| frame.into_rgb())),
+            #[cfg(target_os = "macos")]
+            Self::Mac(decoder) => Ok(decoder.decode(data)?.map(|frame| frame.into_rgb())),
             Self::Software(decoder) => {
                 let Some(frame) = decoder.decode(data)? else {
                     return Ok(None);
