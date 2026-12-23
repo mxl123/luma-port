@@ -520,10 +520,7 @@ impl Desktop {
                                     "未能自动找到红色指针，请确认已在 iPhone 开启「辅助触控」并将指针颜色设为红色。"
                                         .into()
                                 } else {
-                                    format!(
-                                        "指针自动校准未完成，可点下方重试（{}）",
-                                        detail
-                                    )
+                                    format!("指针自动校准未完成，可点下方重试（{}）", detail)
                                 };
                                 self.auto_cal_note = Some(note);
                             } else {

@@ -53,8 +53,12 @@ fn advertises_mirroring_and_pin_prompt() {
     let compatible = make_server("LumaPort".into(), None, display.clone(), output.clone())
         .unwrap()
         .service_info();
-    assert!(compatible.airplay_txt.contains(&("flags".into(), "0x4".into())));
-    assert!(compatible.airplay_txt.contains(&("pw".into(), "false".into())));
+    assert!(compatible
+        .airplay_txt
+        .contains(&("flags".into(), "0x4".into())));
+    assert!(compatible
+        .airplay_txt
+        .contains(&("pw".into(), "false".into())));
     assert!(compatible.raop_txt.contains(&("sf".into(), "0x4".into())));
     let compat_features = compatible
         .airplay_txt

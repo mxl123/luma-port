@@ -439,7 +439,11 @@ fn circular_pointer_ignores_hollow_red_square_app_icons_and_tiny_folder_icons() 
     ring.outer_diameter_pt = 36.0;
     ring.size_tol = 0.50;
     let hits = ring.find_all(&img, &map, &[]);
-    assert_eq!(hits.len(), 1, "expected only the real pointer ring, got {hits:?}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "expected only the real pointer ring, got {hits:?}"
+    );
     let (cx, cy) = map.px_to_pt(hits[0].x_px, hits[0].y_px);
     assert!((cx - 61.0).abs() < 2.0 && (cy - 375.0).abs() < 2.0);
 }

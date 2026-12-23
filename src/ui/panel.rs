@@ -167,9 +167,7 @@ impl Desktop {
         let model_desc = self
             .detected_model
             .clone()
-            .or_else(|| {
-                crate::control::preset_label(self.size.0, self.size.1).map(str::to_string)
-            })
+            .or_else(|| crate::control::preset_label(self.size.0, self.size.1).map(str::to_string))
             .unwrap_or_else(|| "自定义设备".into());
         let mode_tag = if self.manual_size_override {
             "手动尺寸"
@@ -183,7 +181,9 @@ impl Desktop {
             ui.colored_label(colors(ui).error, warn);
             if ui
                 .add_enabled(
-                    idle && connected && self.hub.video.latest().is_ok() && !self.hub.control.paused(),
+                    idle && connected
+                        && self.hub.video.latest().is_ok()
+                        && !self.hub.control.paused(),
                     Button::new("重新自动校准"),
                 )
                 .clicked()
@@ -308,10 +308,7 @@ impl Desktop {
                                         preset.label, preset.width, preset.height
                                     )
                                 } else {
-                                    format!(
-                                        "{} ({}×{})",
-                                        preset.label, preset.width, preset.height
-                                    )
+                                    format!("{} ({}×{})", preset.label, preset.width, preset.height)
                                 };
                                 if ui
                                     .selectable_label(
