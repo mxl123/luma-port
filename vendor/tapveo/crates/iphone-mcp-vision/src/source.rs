@@ -36,6 +36,9 @@ pub trait FrameSource: Send {
         Ok((self.latest()?, None))
     }
     fn describe(&self) -> String;
+    /// The in-process receiver timestamps complete frames on arrival. A read
+    /// error on this source means the session was invalidated or cancelled.
+    fn session_bound(&self) -> bool { false }
     /// Stream health (live sources only).
     fn stats(&self) -> Option<StreamStats> {
         None

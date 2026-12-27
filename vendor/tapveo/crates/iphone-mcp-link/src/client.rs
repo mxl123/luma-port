@@ -50,13 +50,17 @@ pub struct Event {
 
 type Opener = Box<dyn FnMut() -> std::io::Result<Box<dyn LineTransport>> + Send>;
 
+type CommandTiming = Box<dyn Fn(&'static str, Duration, bool) + Send>;
+
 pub struct Client {
+    timing: Option<CommandTiming>,
     opener: Opener,
     before_send: Option<Box<dyn Fn(&str) -> Result<(), LinkError> + Send>>,
     transport: Option<Box<dyn LineTransport>>,
     events: VecDeque<Event>,
     /// A reply may still be in flight (previous command timed out).
     dirty: bool,
+    interrupted: bool,
     pub base_timeout: Duration,
     max_events: usize,
 }
@@ -77,10 +81,12 @@ impl Client {
     pub fn new(opener: impl FnMut() -> std::io::Result<Box<dyn LineTransport>> + Send + 'static) -> Self {
         Self {
             opener: Box::new(opener),
+            timing: None,
             before_send: None,
             transport: None,
             events: VecDeque::new(),
             dirty: false,
+            interrupted: false,
             base_timeout: Duration::from_secs(3),
             max_events: 256,
         }
@@ -127,6 +133,12 @@ impl Client {
         Ok(())
     }
 
+    /// Report host send-to-reply time. Never pass untrusted command strings,
+    /// typed text, credentials, coordinates or firmware replies to diagnostics.
+    pub fn set_command_timing(&mut self, report: impl Fn(&'static str, Duration, bool) + Send + 'static) {
+        self.timing = Some(Box::new(report));
+    }
+
     pub fn is_connected(&self) -> bool {
         self.transport.is_some()
     }
@@ -141,6 +153,7 @@ impl Client {
             let t = (self.opener)().map_err(|e| LinkError::NotConnected(e.to_string()))?;
             log::info!("link up: {}", t.describe());
             self.transport = Some(t);
+            self.interrupted = false;
             self.dirty = true; // drain the `# hello` / `# status` greeting
         }
         Ok(())
@@ -211,6 +224,34 @@ impl Client {
         self.base_timeout + Duration::from_millis(extra_ms.min(600_000))
     }
 
+    // A late reply after an interrupted read has no request ID. Send
+    // emergency button-up immediately, use the distinct pong as an ordering
+    // barrier, then confirm the idempotent release normally. Never replay HID
+    // movements, presses, clicks or keystrokes.
+    fn settle_interrupted(&mut self, next: &str) -> Result<(), LinkError> {
+        let t = self.transport.as_mut().expect("connected");
+        if matches!(next.split_whitespace().next(), Some("release" | "releaseall")) {
+            if let Err(e) = t.send_line(next) { return Err(self.io_fail(e)); }
+        }
+        if let Err(e) = t.send_line("ping") { return Err(self.io_fail(e)); }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(self.io_fail(std::io::Error::new(std::io::ErrorKind::TimedOut,
+                    "控制板未确认同步，请检查连接")));
+            }
+            match t.recv_line(left) {
+                Ok(Some(reply)) if reply == "ok pong" => {
+                    self.interrupted = false;
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(self.io_fail(e)),
+            }
+        }
+    }
+
     /// Send one command and wait for its `ok`/`err` reply. Returns the text after `ok`.
     pub fn command(&mut self, line: &str) -> Result<String, LinkError> {
         let to = self.timeout_for(line);
@@ -225,18 +266,51 @@ impl Client {
             return Err(LinkError::BadCommand(format!("line too long ({} > {MAX_LINE} bytes)", line.len())));
         }
         self.connect()?;
+        if self.interrupted {
+            self.settle_interrupted(line)?;
+        }
         if self.dirty {
             self.pump(Duration::from_millis(150))?;
             self.dirty = false;
         }
-        let t = self.transport.as_mut().expect("connected");
         if let Some(check) = &self.before_send { check(line)?; }
         log::debug!("> {}", safe_command(line));
+        let start = Instant::now();
+        let result = self.write_and_wait(line, timeout);
+        if let Some(report) = &self.timing {
+            let category = match line.split_ascii_whitespace().next() {
+                Some("status") => "status",
+                Some("home") => "home",
+                Some("move") => "move",
+                Some("click") => "click",
+                Some("press") => "press",
+                Some("release" | "releaseall") => "release",
+                Some("scroll") => "scroll",
+                Some("key" | "type") => "keyboard",
+                _ => "other",
+            };
+            report(category, start.elapsed(), result.is_ok());
+        }
+        result
+    }
+
+    fn write_and_wait(&mut self, line: &str, timeout: Duration) -> Result<String, LinkError> {
+        let t = self.transport.as_mut().expect("connected");
         if let Err(e) = t.send_line(line) {
             return Err(self.io_fail(e));
         }
+        let interruptible = self.before_send.is_some() && matches!(line.split_whitespace().next(),
+            Some("move" | "press" | "home" | "pace" | "scroll" | "type"));
         let deadline = Instant::now() + timeout;
+        let mut waiting = false;
         loop {
+            if waiting && interruptible {
+                if let Err(e) = self.check_motion() {
+                    self.interrupted = true;
+                    return Err(e);
+                }
+            }
+            waiting = true;
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 // TCP replies have no request IDs. A late reply cannot be safely
@@ -244,11 +318,13 @@ impl Client {
                 // in a fresh authenticated session without replaying this one.
                 let reconnect = self.transport.as_ref().is_some_and(|t| t.reconnect_on_timeout());
                 if reconnect { self.transport = None; }
-                self.dirty = !reconnect;
+                self.interrupted = !reconnect && self.before_send.is_some();
+                self.dirty = !reconnect && !self.interrupted;
                 return Err(LinkError::Timeout(timeout, safe_command(line).to_string()));
             }
             let t = self.transport.as_mut().expect("connected");
-            match t.recv_line(left) {
+            let read = if interruptible { left.min(Duration::from_millis(40)) } else { left };
+            match t.recv_line(read) {
                 Ok(Some(reply)) => {
                     log::debug!("< {reply}");
                     if let Some(ev) = reply.strip_prefix('#') {
@@ -315,6 +391,43 @@ mod tests {
 
     fn client_with(handler: impl FnMut(&str) -> Vec<String> + Send + Clone + 'static) -> Client {
         Client::new(move || Ok(Box::new(MockTransport::new(handler.clone())) as Box<dyn LineTransport>))
+    }
+
+    #[test]
+    fn pause_while_waiting_releases_before_draining_a_late_reply() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+        let paused = Arc::new(AtomicBool::new(false));
+        let flag = paused.clone();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let writes = commands.clone();
+        let mut c = client_with(move |line| {
+            writes.lock().unwrap().push(line.to_owned());
+            match line {
+                "move 0 300" => {
+                    flag.store(true, Ordering::Release);
+                    vec![]
+                }
+                "release left" => vec!["ok".into()],
+                // The command lost its reply, followed by a stale event.
+                "ping" => vec!["ok stale".into(), "# ble params".into(), "ok pong".into()],
+                "status" => vec!["ok route=ble".into()],
+                _ => panic!("unexpected command"),
+            }
+        });
+        c.set_before_send(move |line| {
+            if paused.load(Ordering::Acquire) && line.starts_with("move") {
+                return Err(LinkError::BadCommand("pause".into()));
+            }
+            Ok(())
+        });
+        let err = c.command_timeout("move 0 300", Duration::from_millis(450)).unwrap_err();
+        assert!(matches!(err, LinkError::BadCommand(_)), "{err}");
+        c.command("release left").unwrap();
+        assert_eq!(c.command("status").unwrap(), "route=ble");
+        let lines = commands.lock().unwrap();
+        assert_eq!(&lines[..2], ["move 0 300","release left"]);
+        assert_eq!(lines.iter().filter(|v| v.starts_with("move")).count(),1);
+        assert_eq!(lines.iter().filter(|v| v.as_str()=="ping").count(),1);
     }
 
     #[test]

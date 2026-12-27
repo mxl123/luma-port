@@ -427,7 +427,9 @@ impl Actions {
                     });
                     let mut adjacent_excl = excl.clone();
                     adjacent_excl.extend(previous_excl.iter().copied());
-                    let adjacent = frame_change(&previous.image, &f.image, &ChangeOpts { exclude_px: adjacent_excl, region_px, ..Default::default() });
+                    // Keep the initial reaction threshold, but a small continuing
+                    // fade must restart the quiet window even at low frame rates.
+                    let adjacent = frame_change(&previous.image, &f.image, &ChangeOpts { block_threshold: 6.0, exclude_px: adjacent_excl, region_px, ..Default::default() });
                     if adjacent.changed_blocks > 0 {
                         last_visual_change = now;
                         previous = f.clone();

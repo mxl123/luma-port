@@ -165,6 +165,9 @@ pub enum ProbePolicy {
     /// Skip it when the observation is confident (detector score) and the stream is demonstrably
     /// alive (the newest frame is recent); probe otherwise.
     OnDoubt,
+    /// The desktop can skip the excursion for an immediately repeated
+    /// action with a confirmed position and live multi-frame agreement.
+    ConfirmedRepeat,
 }
 
 /// What the loop does when the pointer cannot be seen after a move.

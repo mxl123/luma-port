@@ -59,7 +59,7 @@ impl LineBuf {
                     } else {
                         self.buf.extend_from_slice(&chunk[..n]);
                     }
-                    if self.tcp_rules && self.buf.split(|b| *b == b'\n').any(|line| line.len() > 2048) {
+                    if self.buf.split(|b| *b == b'\n').any(|line| line.len() > 2048) {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "firmware line exceeds 2048 bytes"));
                     }
                 }
@@ -331,6 +331,78 @@ mod tests {
         assert_eq!(lb.recv(&mut src, Duration::from_millis(10)).unwrap().as_deref(), Some("# ev"));
         // "partial" has no newline; the slice reader then hits EOF.
         assert!(lb.recv(&mut src, Duration::from_millis(10)).is_err());
+    }
+
+    #[test]
+    fn unterminated_serial_noise_is_bounded() {
+        let noise = vec![b'x'; 4096];
+        let mut source = noise.as_slice();
+        let mut lb = LineBuf::default();
+        let error = lb.recv(&mut source, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!source.is_empty(), "should fail without reading the entire input");
+    }
+
+    // Exercise the system TTY buffers and the real serial line transport.
+    // The PTY pair is already open. It has no USB baud clock or modem lines.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn serial_pty_keeps_reply_order_and_never_replays_a_lost_key() {
+        use serialport::{SerialPort, TTYPort};
+        use std::io::{BufRead, BufReader};
+
+        let mut links = VecDeque::new();
+        let mut boards = Vec::new();
+        for _ in 0..2 {
+            let (mut master, mut slave) = TTYPort::pair().unwrap();
+            master.set_timeout(Duration::from_secs(5)).unwrap();
+            slave.set_timeout(Duration::from_millis(50)).unwrap();
+            boards.push(BufReader::new(master));
+            links.push_back(SerialTransport {
+                path: "virtual".into(),
+                port: Box::new(slave),
+                lb: LineBuf::default(),
+            });
+        }
+        let mut client = crate::Client::new(move || Ok(Box::new(links.pop_front().unwrap())));
+        client.set_before_send(|_| Ok(()));
+        let (finish, wait) = std::sync::mpsc::channel();
+        let device = std::thread::spawn(move || {
+            let mut board = boards.remove(0);
+            for i in 0..100 {
+                let mut command = String::new();
+                board.read_line(&mut command).unwrap();
+                assert_eq!(command, format!("key {}\n", if i % 2 == 0 { "enter" } else { "tab" }));
+                if i % 10 == 0 {
+                    board.get_mut().write_all(b"# route=ble\r\no").unwrap();
+                    std::thread::sleep(Duration::from_millis(2));
+                    write!(board.get_mut(), "k seq={i}\r\n").unwrap();
+                } else {
+                    writeln!(board.get_mut(), "ok seq={i}").unwrap();
+                }
+            }
+            // Simulate unplug after accepting the command and before replying.
+            let mut final_key = String::new();
+            board.read_line(&mut final_key).unwrap();
+            assert_eq!(final_key, "key backspace\n");
+            drop(board);
+            let mut replacement = boards.remove(0);
+            let mut next = String::new();
+            replacement.read_line(&mut next).unwrap();
+            assert_eq!(next, "status\n");
+            replacement.get_mut().write_all(b"ok route=ble\r\n").unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        for i in 0..100 {
+            let key = if i % 2 == 0 { "key enter" } else { "key tab" };
+            assert_eq!(client.command(key).unwrap(), format!("seq={i}"));
+        }
+        assert_eq!(client.take_events().len(), 10);
+        assert!(matches!(client.command("key backspace"), Err(crate::LinkError::Io { .. })));
+        assert!(!client.is_connected());
+        assert_eq!(client.command("status").unwrap(), "route=ble");
+        finish.send(()).unwrap();
+        device.join().unwrap();
     }
 
     #[test]

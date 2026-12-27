@@ -25,6 +25,7 @@
 //!    position replaces the prediction and a correction move is sent (≤ `max_iter` rounds).
 
 pub mod config;
+mod diagonal;
 pub mod gain;
 pub mod humanize;
 pub mod sim;
@@ -158,6 +159,8 @@ pub struct Motion {
     /// position instead of re-homing, move coarse (big reports, high gain) then fine, and look only
     /// after the pointer has stopped. Falls back to the home-based loop when the pointer is not seen.
     pub fast: bool,
+    /// Opt-in to conservative combined mouse reports for the desktop only.
+    pub desktop_vectors: bool,
     pace_now: Option<u8>,
     /// Online gain adaptation in the fast loop (EMA of observed/predicted displacement).
     pub adapt_online: bool,
@@ -230,6 +233,7 @@ impl Motion {
             report_ms: 0,
             pending_reports: 0,
             fast: false,
+            desktop_vectors: false,
             pace_now: None,
             adapt_online: false,
             dirty: false,
@@ -449,6 +453,16 @@ impl Motion {
         self.check_on_screen(to)?;
         self.last_observed = None;
         self.pos = None;
+        if let Some(plan) = self.diagonal(from, to) {
+            if self.pace_set {
+                self.pace_set = false;
+                self.pace_now = None;
+            }
+            self.pace_to(io, plan.step)?;
+            io.move_rel(plan.counts.0, plan.counts.1)?;
+            self.pos = Some(plan.predicted);
+            return Ok(plan.predicted);
+        }
         let mut expected = from;
         for (axis, delta) in [(Axis::X, to.x - from.x), (Axis::Y, to.y - from.y)] {
             if delta.abs() < 1.0 {
@@ -795,7 +809,16 @@ impl Motion {
                 }
                 if fb.requires_fresh() {
                     if probe_used { bail!("cursor refresh budget exhausted; not clicking"); }
-                    if self.tuning.probe_can_be_skipped(&fb.evidence()) {
+                    let evidence = fb.evidence();
+                    let repeated = self.tuning.probe == ProbePolicy::ConfirmedRepeat
+                        && self.last_observed.is_some_and(|(last, when)| {
+                            when.elapsed() <= Duration::from_millis(900)
+                                && pos.dist(&last) <= 2.0 && target.dist(&last) <= 3.0
+                        })
+                        && evidence.live_agreement && !evidence.requires_motion_verification
+                        && evidence.confidence.is_some_and(|c| c >= 0.91)
+                        && evidence.frame_age_ms.is_some_and(|age| age <= 55.0);
+                    if repeated || self.tuning.probe_can_be_skipped(&evidence) {
                         // Confident detection on a demonstrably live stream: no excursion needed.
                         log::info!("fast loop: pre-click probe skipped (confident observation, live stream)");
                         self.timing.probe = "skipped_confident";
@@ -822,36 +845,46 @@ impl Motion {
             let mut moved: Vec<(Axis, u8, f64, f64)> = Vec::new();
             let t_send = Instant::now();
             let (mut sent_x, mut sent_y, mut stage_step) = (0i32, 0i32, 0u8);
-            for (axis, gain) in [(Axis::X, &gx), (Axis::Y, &gy)] {
-                let d = match axis {
-                    Axis::X => target.x - pos.x,
-                    Axis::Y => target.y - pos.y,
-                };
-                if d.abs() < 1.0 {
-                    continue;
-                }
-                let step = Self::step_for(d);
-                let (counts, predicted) = gain.counts_for(d, step);
-                if counts == 0 {
-                    continue;
-                }
-                self.pace_to(io, step)?;
-                stage_step = stage_step.max(step);
-                match axis {
-                    Axis::X => {
-                        io.move_rel(counts, 0)?;
-                        sent_x = counts;
-                        expect.x += predicted;
-                        moved.push((Axis::X, step, pos.x, predicted));
-                    }
-                    Axis::Y => {
-                        io.move_rel(0, counts)?;
-                        sent_y = counts;
-                        expect.y += predicted;
-                        moved.push((Axis::Y, step, pos.y, predicted));
-                    }
-                }
+            if let Some(plan) = self.diagonal(pos, target) {
+                // A mixed-axis observation cannot train either one-axis curve.
+                self.pace_to(io, plan.step)?;
+                (sent_x, sent_y) = plan.counts;
+                io.move_rel(sent_x, sent_y)?;
+                stage_step = plan.step;
+                expect = plan.predicted;
                 sent = true;
+            } else {
+                for (axis, gain) in [(Axis::X, &gx), (Axis::Y, &gy)] {
+                    let d = match axis {
+                        Axis::X => target.x - pos.x,
+                        Axis::Y => target.y - pos.y,
+                    };
+                    if d.abs() < 1.0 {
+                        continue;
+                    }
+                    let step = Self::step_for(d);
+                    let (counts, predicted) = gain.counts_for(d, step);
+                    if counts == 0 {
+                        continue;
+                    }
+                    self.pace_to(io, step)?;
+                    stage_step = stage_step.max(step);
+                    match axis {
+                        Axis::X => {
+                            io.move_rel(counts, 0)?;
+                            sent_x = counts;
+                            expect.x += predicted;
+                            moved.push((Axis::X, step, pos.x, predicted));
+                        }
+                        Axis::Y => {
+                            io.move_rel(0, counts)?;
+                            sent_y = counts;
+                            expect.y += predicted;
+                            moved.push((Axis::Y, step, pos.y, predicted));
+                        }
+                    }
+                    sent = true;
+                }
             }
             if !sent {
                 if fb.requires_fresh() && !post_move_confirmed {

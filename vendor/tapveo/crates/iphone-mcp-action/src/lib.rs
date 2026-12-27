@@ -9,6 +9,7 @@
 pub mod bench;
 pub mod config;
 mod device;
+mod desktop;
 pub mod livetest;
 pub mod replay;
 pub mod stream;
@@ -313,6 +314,27 @@ impl StabilityWindow {
     }
 }
 
+/// Early arrival is restricted to a pair of independent, strong ring
+/// detections near the expected destination. Times come from the receiver,
+/// not from repeated reads or the time the detector spent running.
+#[derive(Default)]
+struct Arrival(Option<(Point, SystemTime)>);
+
+impl Arrival {
+    fn observe(&mut self, expected: Point, detected: Option<(Point, f64)>,
+        captured: SystemTime, eligible: bool) -> Option<(Point, bool)> {
+        let previous = self.0.take();
+        let (p, _) = detected.filter(|(p, score)| {
+            eligible && *score >= 0.91 && p.dist(&expected) <= 2.0
+        })?;
+        self.0 = Some((p, captured));
+        let (last, at) = previous?;
+        let gap = captured.duration_since(at).ok()?;
+        ((Duration::from_millis(12)..=Duration::from_millis(70)).contains(&gap)
+            && last.dist(&p) <= 1.5).then_some((p, true))
+    }
+}
+
 /// What the last `locate_stable` saw, for the timing report and the probe policy.
 #[derive(Default)]
 struct Diag {
@@ -525,13 +547,16 @@ impl CursorFeedback for VisionFeedback<'_> {
         let mut frames = 0u32;
         let mut first_fresh: Option<Duration> = None;
         let mut score: Option<f64> = None;
+        let bound = self.src.session_bound();
+        let mut arrival = Arrival::default();
         loop {
             match self.src.latest() {
                 Ok(f) => {
-                    if ScreenMap::detect(&f.image, self.screen.0, self.screen.1).landscape() {
-                        bail!("mirrored frame changed to landscape; not clicking");
-                    }
+                    let mut matched = None;
                     if evidence.seq != Some(f.seq) {
+                        if ScreenMap::detect(&f.image, self.screen.0, self.screen.1).landscape() {
+                            bail!("mirrored frame changed to landscape; not clicking");
+                        }
                         frames += 1;
                         let det = self.detect_frame(&f, hint);
                         let fresh_frame = min_t.map_or(true, |t| f.captured >= t);
@@ -541,12 +566,16 @@ impl CursorFeedback for VisionFeedback<'_> {
                         score = det.map(|d| d.1);
                         let p = det.map(|d| d.0);
                         evidence.observe(t_start.elapsed(), f.seq, fresh_frame, p);
+                        if let Some(target) = expected.filter(|_| bound && self.det.ring.is_some()) {
+                            matched = arrival.observe(target, det, f.captured, fresh_frame
+                                && !self.requires_motion_verification && f.age() <= Duration::from_millis(50));
+                        }
                         if p.is_some() {
                             hint = p;
                             ever_seen = true;
                         }
                     }
-                    if let Some((p, live)) = evidence.evaluate(t_start.elapsed()) {
+                    if let Some((p, live)) = matched.or_else(|| evidence.evaluate(t_start.elapsed())) {
                         if expected.is_some_and(|target| p.dist(&target) > 3.0)
                             && t_start.elapsed() < Duration::from_millis(220).min(timeout)
                         {
@@ -563,7 +592,7 @@ impl CursorFeedback for VisionFeedback<'_> {
                 }
                 Err(e) => {
                     evidence.invalidate();
-                    if t_start.elapsed() >= timeout {
+                    if bound || t_start.elapsed() >= timeout {
                         return Err(e);
                     }
                 }
@@ -976,6 +1005,7 @@ impl Actions {
     pub fn configure_desktop_pointer(&mut self, open_loop: bool) {
         self.motion.forget();
         self.desktop = true;
+        self.motion.desktop_vectors = true;
         self.route_verified_at = None;
         self.motion.report_ms = 0;
         self.motion.cfg.rehome_every_move = !open_loop;
@@ -1157,7 +1187,7 @@ impl Actions {
             let fresh = self.cfg.vision.source.is_live();
             let s = self.motion.cfg.screen;
             // Frame before the move: the difference to the next frame shows where the pointer went.
-            let before = src.latest().ok();
+            let before = if src.session_bound() { Some(src.latest()?) } else { src.latest().ok() };
             if let Some(f) = &before {
                 if ScreenMap::detect(&f.image, s.w, s.h).landscape() {
                     bail!("the iPhone is in landscape ({}×{} frame): pointer mapping only supports portrait. Rotate it back (or turn on the orientation lock) and retry", f.image.width(), f.image.height());
@@ -1346,7 +1376,15 @@ impl Actions {
         let t_all = Instant::now();
         let auto = if approach.is_none() { self.edge_approach(x, y) } else { None };
         let approach = approach.or(auto.as_ref());
-        let mut motion = self.move_to_inner(x, y, approach)?;
+        let motion = self.move_to_inner(x, y, approach)?;
+        self.click_positioned(motion, hold_ms, kind, approach, park, t_all)
+    }
+
+    // The desktop can start positioning on mouse-down and commit a tap on
+    // mouse-up. Reuse exactly the same convergence, identity and permit checks.
+    fn click_positioned(&mut self, mut motion: MoveReport, hold_ms: u64, kind: &'static str,
+        approach: Option<&Approach>, park: Option<Point>, t_all: Instant) -> Result<TapReport> {
+        let Point { x, y } = motion.target;
         let blind_bound_pt = if motion.mode == "blind_nudge" { self.motion.last_blind_bound() } else { None };
         if motion.mode == "blind_nudge" {
             let bound = self.motion.last_blind_bound().unwrap_or(f64::INFINITY);
@@ -1507,15 +1545,21 @@ impl Actions {
 
     /// Type ASCII text (`\n` = Return, `\t` = Tab). See [`text`] for the input-method caveat.
     pub fn type_text(&mut self, s: &str) -> Result<TypeReport> {
+        self.type_with_progress(s, |_| {})
+    }
+
+    /// LumaPort: report only the original byte offset acknowledged by the
+    /// board. Never hand the content of a typed command to diagnostics.
+    pub fn type_with_progress(&mut self, s: &str, confirmed: impl FnMut(usize)) -> Result<TypeReport> {
         text::validate(s)?;
         self.foreground_gate("type")?;
         self.guard(gate::GateAction::TypeText { text: s.to_string() }, gate::Phase::Final, None)?;
-        let r = self.type_text_inner(s);
+        let r = self.type_text_inner(s, confirmed);
         self.permit = None;
         r
     }
 
-    fn type_text_inner(&mut self, s: &str) -> Result<TypeReport> {
+    fn type_text_inner(&mut self, s: &str, mut confirmed: impl FnMut(usize)) -> Result<TypeReport> {
         self.require_route()?;
         let before = self.cfg.typing.before_type.clone();
         for combo in &before {
@@ -1529,6 +1573,7 @@ impl Actions {
             let units = self.motion.human.as_mut().expect("checked").plan_typing(s, fw_gap);
             let min_gap = units.iter().skip(1).map(|u| u.interval_ms).min().unwrap_or(0);
             let mut prev: Option<Instant> = None;
+            let mut offset = 0;
             for u in &units {
                 if let Some(p) = prev {
                     let due = p + Duration::from_millis(u.interval_ms);
@@ -1539,6 +1584,8 @@ impl Actions {
                 }
                 prev = Some(Instant::now());
                 self.send(&format!("type {}", iphone_mcp_link::client::escape_type_text(&u.text)))?;
+                offset += u.text.len();
+                confirmed(offset);
             }
             return Ok(TypeReport {
                 chars: s.chars().count(),
@@ -1549,9 +1596,10 @@ impl Actions {
                 note: text::IME_NOTE,
             });
         }
-        let chunks = text::chunks(s, if self.desktop { 8 } else { 400 }); // Bound already-submitted typing after a pause.
-        for c in &chunks {
+        let chunks = text::chunks_with_offsets(s, if self.desktop { 8 } else { 400 }); // Bound already-submitted typing after a pause.
+        for (c, offset) in &chunks {
             self.send(&format!("type {c}"))?;
+            confirmed(*offset);
         }
         Ok(TypeReport { chars: s.chars().count(), commands: chunks.len() + before.len(), humanized: false, min_gap_ms: 0, elapsed_ms: t0.elapsed().as_millis() as u64, note: text::IME_NOTE })
     }

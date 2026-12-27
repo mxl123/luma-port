@@ -16,3 +16,11 @@ The XIAO ESP32-S3 firmware comes from a separate [v0.4.1 release](https://github
 - Shared decoded RGB buffers between the renderer and vision code. Added support for partial detector settings and updated tests to use shared frames and loopback connections.
 - Moved desktop calibration out of individual taps. Avoided duplicate waits for acknowledged movement reports. The fast pointer mode uses calibrated motion and can start from a recently detected cursor ring.
 - Adjusted live tracking to allow for mirroring delay before correcting off-target positions. The visual loop checks pointer identity and stops if local recovery cannot locate the pointer.
+
+### Desktop changes in LumaPort 0.2.0
+
+- Added optional acknowledged-command timing by category, interruptible motion waits, bounded serial reads, release on cancellation and a distinct ping reply to drain a late acknowledgment. These changes do not introduce automatic input retries.
+- Added a desktop pointer path that can start positioning on mouse-down, stream drag positions, and release the mouse on cancellation. Added progress callbacks for acknowledged chunks of escaped ASCII input.
+- Added session-bound frame sources, an early settle check for two consistent, fresh, high-confidence detections, and a recent-confirmation policy for repeated targets. Kept the slower recovery path for ambiguous detections.
+- Added an opt-in, calibrated two-axis move for compatible gains, bounded report lengths and interior targets. Kept separate axis moves for edges, uncertainty or non-beneficial combinations. Added simulated motion and timing tests.
+- The firmware image and the device command set are unchanged.

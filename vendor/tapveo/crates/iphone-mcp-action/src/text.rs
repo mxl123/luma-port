@@ -34,17 +34,22 @@ pub fn validate(s: &str) -> Result<()> {
 
 /// Escape and split into firmware `type` payloads of at most `max` bytes (escapes never split).
 pub fn chunks(s: &str, max: usize) -> Vec<String> {
+    chunks_with_offsets(s, max).into_iter().map(|(chunk, _)| chunk).collect()
+}
+
+// Offsets refer to the original validated input, including escaped backslashes.
+pub(crate) fn chunks_with_offsets(s: &str, max: usize) -> Vec<(String,usize)> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    for c in s.chars() {
+    for (offset, c) in s.char_indices() {
         let e = iphone_mcp_link::client::escape_type_text(&c.to_string());
         if cur.len() + e.len() > max {
-            out.push(std::mem::take(&mut cur));
+            out.push((std::mem::take(&mut cur), offset));
         }
         cur.push_str(&e);
     }
     if !cur.is_empty() {
-        out.push(cur);
+        out.push((cur, s.len()));
     }
     out
 }
