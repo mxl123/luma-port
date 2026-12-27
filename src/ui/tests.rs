@@ -507,6 +507,27 @@ async fn entrance_never_holds_or_duplicates_the_first_click() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wheel_preferences_change_only_local_direction_and_gain() -> Result<()> {
+    let mut p = Preview::new()?;
+    p.app.prefs.pointer.reverse = true;
+    p.app.prefs.pointer.scroll_percent = 150;
+    p.events(vec![Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(2., -2.),
+        modifiers: Modifiers::NONE,
+    }]);
+    p.idle().await;
+    let lines = p.finish()?;
+    let commands: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("scroll "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(commands, ["scroll -3 3"]);
+    Ok(())
+}
+
 #[test]
 fn clipboard_requires_an_approved_frame_from_the_visible_session() {
     let mut app = desktop();

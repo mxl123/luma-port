@@ -20,6 +20,10 @@ pub(super) struct PreviewInput {
 }
 
 impl PreviewInput {
+    pub(super) fn clear_scroll(&mut self) {
+        self.scroll = None;
+    }
+
     pub(super) fn fast_reset(&mut self) {
         self.fast = None;
     }
@@ -150,10 +154,15 @@ impl Desktop {
         let pixels = frame.rgb.dimensions();
         if input.hovered() && image.contains(pos) {
             let map = frame.map(self.hub.size());
-            if !map.landscape() && project(pos, image, pixels, &map).is_some() {
-                ui.ctx().set_cursor_icon(CursorIcon::None);
-                let p = ui.painter_at(image);
-                super::illustration::cursor(&p, pos);
+            if !map.landscape() {
+                if let Some(target) = project(pos, image, pixels, &map) {
+                    ui.ctx().set_cursor_icon(CursorIcon::None);
+                    let p = ui.painter_at(image);
+                    if self.prefs.pointer.guides {
+                        guides(&p, image, pos, target);
+                    }
+                    super::illustration::cursor(&p, pos);
+                }
             }
         }
         if pressed && input.hovered() && self.pointer_down.is_none() {
@@ -272,7 +281,7 @@ impl Desktop {
             .unwrap_or((binding, Instant::now(), Vec2::ZERO));
         if delta != Vec2::ZERO {
             when = Instant::now();
-            ticks += delta;
+            ticks += delta * self.prefs.pointer.scroll_factor();
         }
         ticks = ticks.clamp(Vec2::splat(-6.), Vec2::splat(6.));
         let lines = vec2(ticks.x.trunc(), ticks.y.trunc());
@@ -284,4 +293,30 @@ impl Desktop {
             self.input.scroll = Some((binding, when, ticks));
         }
     }
+}
+
+fn guides(p: &Painter, image: Rect, pos: Pos2, point: Point) {
+    for stroke in [
+        Stroke::new(2_f32, Color32::from_black_alpha(82)),
+        Stroke::new(1_f32, Color32::from_white_alpha(191)),
+    ] {
+        p.hline(image.x_range(), pos.y, stroke);
+        p.vline(pos.x, image.y_range(), stroke);
+    }
+    let text = format!("{:.0}, {:.0}", point.x.floor(), point.y.floor());
+    let label = p.layout_no_wrap(text, digits(11.), Color32::WHITE);
+    let size = label.size() + vec2(12., 7.);
+    if size.x > image.width() || size.y > image.height() {
+        return;
+    }
+    let mut origin = pos + vec2(14., 18.);
+    if origin.x + size.x > image.right() {
+        origin.x = pos.x - size.x - 12.;
+    }
+    if origin.y + size.y > image.bottom() {
+        origin.y = pos.y - size.y - 12.;
+    }
+    let rect = Rect::from_min_size(origin.max(image.min), size);
+    p.rect_filled(rect, 6, Color32::from_black_alpha(200));
+    p.galley(rect.center() - label.size() * 0.5, label, Color32::WHITE);
 }

@@ -17,6 +17,37 @@ pub struct Settings {
     pub board_key: String,
     #[serde(default)]
     pub quality: crate::receiver::QualityMode,
+    #[serde(default)]
+    pub pointer: PointerSettings,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct PointerSettings {
+    pub scroll_percent: u16,
+    pub reverse: bool,
+    pub guides: bool,
+}
+
+impl Default for PointerSettings {
+    fn default() -> Self {
+        Self {
+            scroll_percent: 100,
+            reverse: false,
+            guides: false,
+        }
+    }
+}
+
+impl PointerSettings {
+    pub fn scroll_factor(self) -> f32 {
+        let speed = f32::from(self.scroll_percent.clamp(50, 200)) / 100.;
+        if self.reverse {
+            -speed
+        } else {
+            speed
+        }
+    }
 }
 
 pub fn secret() -> String {
@@ -54,6 +85,7 @@ impl Settings {
             address: "iphone-mcp.local:7777".into(),
             board_key: String::new(),
             quality: Default::default(),
+            pointer: Default::default(),
         }
     }
 
@@ -231,9 +263,15 @@ mod tests {
         let created = Settings::create(&dir);
         let mut legacy = serde_json::to_value(&created)?;
         legacy.as_object_mut().unwrap().remove("quality");
+        legacy.as_object_mut().unwrap().remove("pointer");
         fs::write(&path, serde_json::to_vec(&legacy)?)?;
         let mut settings = Settings::load(&dir)?;
         assert_eq!(settings.quality, QualityMode::Auto);
+        assert_eq!(settings.pointer.scroll_factor(), 1.);
+        assert!(!settings.pointer.guides);
+        settings.pointer.reverse = true;
+        settings.pointer.guides = true;
+        settings.pointer.scroll_percent = 150;
         let writer = Writer::start(dir.clone(), |msg| panic!("{msg}"))?;
         settings.quality = QualityMode::High;
         writer.save(&settings)?;
@@ -245,6 +283,8 @@ mod tests {
         drop(writer);
         let saved = Settings::load(&dir)?;
         assert_eq!(saved.quality, QualityMode::Smooth);
+        assert_eq!(saved.pointer.scroll_factor(), -1.5);
+        assert!(saved.pointer.guides);
         assert_eq!(saved.pin, created.pin);
         assert_eq!(saved.mcp_key, created.mcp_key);
         #[cfg(unix)]

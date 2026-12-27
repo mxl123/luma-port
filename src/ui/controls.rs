@@ -1,4 +1,5 @@
 //! Controls shown only after a board has a live HID route.
+use super::chrome::toggle;
 use super::*;
 
 impl Desktop {
@@ -110,6 +111,7 @@ impl Desktop {
             self.board.pointer_open = false;
         }
         if !self.shortcut_keys && (!compact || self.board.pointer_open) {
+            self.pointer_controls(ui);
             if live && calibrated {
                 let fast = self.fast();
                 ui.add_enabled_ui(idle && ready && self.fast_available(), |ui| {
@@ -184,7 +186,7 @@ impl Desktop {
         if compact
             && ui
                 .add(
-                    Button::new("指针定位")
+                    Button::new("指针与滚动")
                         .min_size(vec2(ui.available_width(), 32.))
                         .frame_when_inactive(false),
                 )
@@ -226,6 +228,104 @@ impl Desktop {
         }
         self.toast("投屏已变化，未复制画面");
     }
+
+    fn pointer_controls(&mut self, ui: &mut Ui) {
+        let c = colors(ui);
+        let old = self.prefs.pointer;
+        let settings = &mut self.prefs.pointer;
+        ui.add_space(8.);
+        ui.horizontal(|ui| {
+            ui.label("滚动速度");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{}%", settings.scroll_percent))
+                        .font(digits(11.5))
+                        .color(c.secondary),
+                );
+            });
+        });
+        let finished = speed(ui, &mut settings.scroll_percent);
+        ui.add_space(5.);
+        for (label, value, caption) in [
+            ("指针辅助", &mut settings.guides, Some("显示十字准线与坐标")),
+            ("反转滚动", &mut settings.reverse, None),
+        ] {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(174.);
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    ui.label(label);
+                    if let Some(hint) = caption {
+                        note(ui, hint);
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle(ui, label, *value, self.motion.enabled).clicked() {
+                        *value = !*value;
+                    }
+                });
+            });
+        }
+        ui.add_space(4.);
+        let changed = *settings != old;
+        if changed {
+            self.input.clear_scroll();
+        }
+        if finished || (changed && !ui.input(|i| i.pointer.primary_down())) {
+            self.save();
+        }
+    }
+}
+
+fn speed(ui: &mut Ui, value: &mut u16) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::click_and_drag());
+    let c = colors(ui);
+    let bar = rect.shrink2(vec2(7., 0.));
+    if response.clicked() || response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = ((pos.x - bar.left()) / bar.width()).clamp(0., 1.);
+            *value = 50 + (t * 15.).round() as u16 * 10;
+            response.request_focus();
+        }
+    }
+    if response.has_focus() {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            *value = value.saturating_sub(10).max(50);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            *value = value.saturating_add(10).min(200);
+        }
+    }
+    if response.double_clicked() {
+        *value = 100;
+    }
+    response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(*value), "滚动速度"));
+    let x = bar.left() + bar.width() * ((f32::from(*value) - 50.) / 150.).clamp(0., 1.);
+    let mid = pos2(x, bar.center().y);
+    let p = ui.painter();
+    p.hline(bar.x_range(), mid.y, Stroke::new(2_f32, c.line));
+    p.hline(bar.left()..=x, mid.y, Stroke::new(2_f32, c.text));
+    let handle = Rect::from_center_size(mid, Vec2::splat(14.));
+    p.rect(
+        handle,
+        4,
+        c.control,
+        Stroke::new(1.5_f32, c.text),
+        StrokeKind::Inside,
+    );
+    if response.has_focus() || response.hovered() {
+        p.rect_stroke(
+            handle.expand(2.),
+            5,
+            Stroke::new(1.5_f32, c.line),
+            StrokeKind::Outside,
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("双击恢复 100%，方向键微调")
+        .drag_stopped()
 }
 
 fn shortcut(
