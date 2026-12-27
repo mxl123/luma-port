@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>LumaPort · 实机延迟测量</title>
+<style>
+:root{color-scheme:light;--sheet:#fff;--ink:#1f2023;--muted:#5b6069;--line:#dadbdf;--base:#ededf0;--signal:#fa5820}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--ink);font:14px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1280px;margin:auto;padding:0 clamp(14px,3vw,40px) 56px}
+header,.line,.bar,label{display:flex;align-items:center;gap:10px}
+header{padding:20px 0 17px;justify-content:space-between}
+header strong{font-size:16px;letter-spacing:.02em}
+header span,small,.muted{font-size:13px;color:var(--muted)}
+h1,h2,p{margin:0}
+h1{font-weight:650;font-size:18px}
+h2{font-size:15px;font-weight:600}
+hr{height:1px;background:var(--line);border:0;margin:0}
+button,select,input{font:inherit;color:inherit;min-width:0}
+button,select,input[type=number]{border:1px solid var(--line);background:var(--sheet);border-radius:8px;min-height:38px;padding:6px 12px}
+button{box-shadow:0 1px 1px #2023280c;font-weight:530;cursor:pointer}
+button:disabled{box-shadow:none;opacity:.46;cursor:default}
+button:not(:disabled):hover{border-color:#777c84}
+button:not(:disabled):active{transform:translateY(1px)}
+:focus-visible{outline:3px solid #ed723d;outline-offset:2px}
+.primary{background:var(--ink);color:var(--sheet);border-color:var(--ink)}
+#pick{margin-left:auto}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 324px;gap:16px}
+.sheet{background:var(--sheet);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.bar{flex-wrap:wrap;justify-content:space-between}
+.pad{padding:16px 19px}
+#stage{position:relative;background:#17181b;display:grid;place-items:center;min-height:290px;height:clamp(350px,49vh,680px);overflow:hidden}
+video{width:100%;height:100%;position:absolute;object-fit:contain}
+#empty{position:relative;max-width:450px;text-align:center;padding:22px;color:#f9f9fa}
+#empty p{margin:8px auto 0;color:#bbbcc2;font-size:14px}
+#empty svg{margin:0 0 14px}
+input[type=range]{display:block;width:100%;accent-color:var(--signal);height:24px;margin:0 0 10px;cursor:pointer}
+input[type=number]{width:78px;text-align:right;padding:6px}
+#num{width:90px}
+#time{font:13px ui-monospace,monospace;margin-left:auto}
+#msg{min-height:21px;margin-top:10px}
+#msg[data-error]{color:#ae380c}
+aside{display:grid;align-content:start;gap:13px}
+aside label{justify-content:space-between}
+[hidden]{display:none!important}
+select{min-width:122px}
+details{font-size:13px;color:var(--muted)}
+summary{cursor:pointer}
+details p{margin:6px 0 8px;line-height:1.7}
+.marks{display:grid;gap:8px}
+.marks button{text-align:left;display:flex;align-items:center;gap:10px;padding:10px}
+kbd{background:var(--base);min-width:22px;text-align:center;padding:2px 5px;border-radius:5px;color:var(--muted);font:12px/1.5 ui-monospace,monospace}
+.marks output{margin-left:auto;font-size:13px;color:var(--muted)}
+.marks button.set{border-color:var(--ink)}
+.marks .set kbd{background:var(--ink);color:var(--sheet)}
+#total{flex:1;min-height:22px}
+#save{flex:auto}
+#summary{margin-top:16px}
+.wrap{overflow:auto}
+table{border-collapse:collapse;text-align:right;width:100%;white-space:nowrap}
+th,td{border-top:1px solid var(--line);padding:10px 18px}
+th:first-child,td:first-child{text-align:left}
+th{font-size:13px;font-weight:500;color:var(--muted)}
+td:last-child{font-weight:600}
+#list{max-height:320px}
+#list button{min-height:32px;padding:4px 10px;font-size:13px}
+#guide{line-height:1.8;max-width:950px;margin-top:18px}
+@media(max-width:900px){.layout{grid-template-columns:minmax(0,1fr)}#stage{height:50vh;min-height:230px}.marks{grid-template-columns:repeat(3,1fr)}.marks button{display:grid;grid-template-columns:auto 1fr;font-size:13px;gap:5px}.marks output{grid-column:1/-1;margin-left:0}aside{gap:10px}}
+@media(max-width:540px){main{padding:0 10px 30px}.pad{padding:12px}.line,.bar{gap:7px}.bar h1{font-size:16px}#stage{height:36vh}#time{font-size:12px}#controls{justify-content:flex-start}#num{width:74px}#actions{width:100%;display:grid;grid-template-columns:repeat(3,1fr)}.marks{gap:5px}.marks button{padding:8px 5px;gap:4px}.marks kbd{display:none}.marks output{font-size:12px}th,td{padding:9px 10px}header{padding:14px 2px}header strong{font-size:14px}header span{font-size:12px}}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#f0f0f2;--muted:#adafb9;--sheet:#24262b;--line:#42444b;--base:#191a1d}#msg[data-error]{color:#ffa980}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="line">
+    <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+      <rect width="28" height="28" rx="8" fill="#202125"/>
+      <path stroke="#eee" stroke-width="2" fill="none" d="M11 21H9a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v4"/>
+      <path fill="#ff6328" d="M12 12l11 4-5 2-2 6z"/>
+    </svg>
+    <strong>LumaPort</strong>
+  </div>
+  <span>离线测量 · 录像留在本机</span>
+</header>
+<div class="layout">
+  <section class="sheet">
+    <div class="bar pad">
+      <h1>实机延迟测量</h1>
+      <button id="pick" class="primary">选择录像</button>
+      <input id="file" type="file" accept="video/*" hidden>
+    </div>
+    <div id="stage" tabindex="0" role="group" aria-label="录像区，聚焦后可使用快捷键">
+      <video id="video" muted playsinline preload="auto" aria-label="同框录像"></video>
+      <div id="empty">
+        <svg width="86" height="60" viewBox="0 0 86 60" fill="none" aria-hidden="true">
+          <rect x="3" y="4" width="69" height="43" rx="6" stroke="#cccdd2" stroke-width="2"/>
+          <path d="M22 55h24m-12-8v8" stroke="#cccdd2" stroke-width="2" stroke-linecap="round"/>
+          <rect x="56" y="15" width="26" height="41" rx="5" stroke="#cccdd2" stroke-width="2" fill="#17181b"/>
+          <path d="M27 17l16 7-7 2-3 8z" fill="#ff6023"/>
+        </svg>
+        <h2>同一镜头拍下鼠标、手机和电脑</h2>
+        <p>用恒定帧率录像，保留完整的按下和回显过程。<br>每段录像只测一种操作和一组设备。</p>
+      </div>
+    </div>
+    <div class="pad">
+      <input aria-label="定位录像帧" type="range" id="range" min="0" max="0" value="0" step="1" disabled>
+      <div id="controls" class="bar">
+        <div id="actions" class="line">
+          <button id="back" disabled>上一帧</button>
+          <button id="play" disabled>播放</button>
+          <button id="next" disabled>下一帧</button>
+        </div>
+        <label>帧号 <input type="number" id="num" value="0" min="0" step="1" disabled></label>
+        <output id="time">0.000 s</output>
+      </div>
+      <p class="muted" role="status" id="msg">空格播放或暂停，方向键逐帧移动，按住 Shift 每次移动 10 帧。</p>
+    </div>
+  </section>
+  <aside class="sheet pad">
+    <h2>标记同一次点击</h2>
+    <label>每秒拍摄帧数<input type="number" id="capture" min="1" max="2000" step="any" value="60"></label>
+    <label><span>录像为匀速慢动作</span><input type="checkbox" id="slow"></label>
+    <label id="speed" hidden>文件每秒播放帧数<input type="number" id="rate" min="1" max="2000" step="any" value="30"></label>
+    <p id="precision" class="muted"></p>
+    <hr>
+    <div class="marks">
+      <button id="input" disabled><kbd>1</kbd>鼠标按下<output>未标记</output></button>
+      <button id="phone" disabled><kbd>2</kbd>手机响应<output>未标记</output></button>
+      <button id="desk" disabled><kbd>3</kbd>电脑回显<output>未标记</output></button>
+    </div>
+    <label>点击结果
+      <select id="result">
+        <option>命中</option><option>误点</option><option>超时</option><option>拒绝</option><option>无法确认</option>
+      </select>
+    </label>
+    <div id="total" class="muted" aria-live="polite"></div>
+    <div class="line">
+      <button id="reset" disabled>重标</button>
+      <button id="save" class="primary" disabled>记录本次</button>
+    </div>
+  </aside>
+</div>
+<section id="summary" class="sheet">
+  <div class="bar pad">
+    <div><h2>本段录像</h2><p class="muted" id="count">尚无记录</p></div>
+    <button id="export" disabled>导出 CSV</button>
+  </div>
+  <div class="wrap">
+    <table aria-label="命中样本延迟，单位为毫秒">
+      <thead><tr><th>耗时 (ms)</th><th>P50</th><th>P95</th><th>最长</th></tr></thead>
+      <tbody id="stats"></tbody>
+    </table>
+  </div>
+  <div class="wrap" id="list" hidden>
+    <table aria-label="逐次点击">
+      <thead><tr><th>点击结果</th><th>鼠标帧</th><th>手机帧</th><th>电脑帧</th><th>总计 (ms)</th><th>操作</th></tr></thead>
+      <tbody id="entries"></tbody>
+    </table>
+  </div>
+</section>
+<details id="guide">
+  <summary>怎样读帧和比较两版结果</summary>
+  <p>用无敏感内容的页面测试。分别录制首击和连续点击，视觉校正和快速估算也要分开。两版使用同一台设备、相同网络与镜像参数。录制时让三处动作处于相近的画面高度，减少滚动快门带来的偏差。</p>
+  <p>使用原速恒定帧率录像，核实实际拍摄帧率。240 fps 拍摄、每秒播放 30 帧的全程八倍慢动作，应分别填 240 和 30。可变帧率、局部慢放、补帧或删帧的素材不适用。浏览器的定位精度受编码与播放器限制，建议用有帧号的短片核对。</p>
+  <p>帧号从 0 开始。输入帧号后按 Enter 跳转。逐帧找到第一次可见的按下、手机内容变化以及预览内容变化。忽略桌面自己的点击动效。用数字 1、2、3 标记，按 Enter 记录。使用键盘前单击录像区域，让焦点离开按钮或输入框。失败只需标记按下并选择原因，未命中的记录不会计入延迟分位数。</p>
+  <p>每次时差等于帧数差除以拍摄帧率。两次变化在同一帧只能说明未分辨出时间差。P50 和 P95 取命中样本升序排列后第 ⌈比例 × 样本数⌉ 个值。导出后另行记录版本号、设备、定位方式与网络条件。本页不会保存录像、文件名或测量历史，关闭前请导出。</p>
+</details>
+</main>
+<script id="math">
+"use strict";
+// Results are always derived from frame indices, never from rounded timestamps.
+function durations(marks, fps) {
+  const [input, phone, desk] = marks;
+  return [phone - input, desk - phone, desk - input].map(delta => delta * 1000 / fps);
+}
+function stats(values) {
+  if (!values.length) return ["—", "—", "—"];
+  const ordered = values.slice().sort((a, b) => a - b);
+  return [50, 95, 100].map(p => ordered[Math.ceil(p * ordered.length / 100) - 1].toFixed(2));
+}
+function validate(marks, hit, records) {
+  if (marks[0] === null) return "请先标记鼠标按下的帧。";
+  if (records.some(r => r.marks[0] === marks[0])) return "该次按下已记录，请检查帧号。";
+  if (!hit) return "";
+  if (marks.some(n => n === null)) return "继续标记手机响应和电脑回显。";
+  if (marks[0] > marks[1] || marks[1] > marks[2]) return "帧号顺序有误，请重新标记。";
+  return "";
+}
+function csv(records) {
+  const rows = [["序号", "结果", "拍摄帧率", "播放帧率", "按下帧", "手机帧", "回显帧",
+                 "按下至手机_ms", "手机至回显_ms", "按下至回显_ms"]];
+  records.forEach((r, i) => rows.push([
+    i + 1, r.result, r.capture, r.rate, ...r.marks,
+    ...(r.ms ? r.ms.map(ms => ms.toFixed(3)) : ["", "", ""])
+  ]));
+  return "\ufeff" + rows.map(row => row.join(",")).join("\r\n") + "\r\n";
+}
+</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const video = $("video");
+const buttons = ["input", "phone", "desk"].map($);
+const controls = ["back", "next", "play", "range", "num"].map($);
+const sources = ["capture", "slow", "rate"].map($);
+const capture = () => $("capture").valueAsNumber;
+const rate = () => $("slow").checked ? $("rate").valueAsNumber : capture();
+const validFps = () => [capture(), rate()].every(x => x >= 1 && x <= 2000) && rate() <= capture();
+const ready = () => Number.isFinite(video.duration) && video.duration > 0 && video.readyState >= 1 && !video.error;
+const lengthInFrames = () => Math.max(1, Math.round(video.duration * rate()));
+const hit = () => $("result").selectedIndex === 0;
+const dirty = () => unsaved || marks.some(n => n !== null);
+let objectURL = "";
+let frame = 0;
+let marks = [null, null, null];
+let records = [];
+let unsaved = false;
+let pending = false;
+
+function message(text, error = false) {
+  $("msg").textContent = text;
+  $("msg").toggleAttribute("data-error", error);
+}
+function update() {
+  const loaded = ready() && validFps();
+  const stable = loaded && video.paused && !pending && !video.seeking && video.readyState >= 2;
+  const locked = records.length > 0 || marks.some(n => n !== null);
+  sources.forEach(c => c.disabled = locked);
+  $("speed").hidden = !$("slow").checked;
+  $("precision").textContent = validFps()
+    ? "每帧 " + (1000 / capture()).toFixed(2) + " ms" + (locked ? " · 已锁定帧率" : " · 请先核对录像的实际帧率")
+    : "帧率应在 1 至 2000 之间，播放帧率不能大于拍摄帧率。";
+  controls.forEach(c => c.disabled = !loaded);
+  $("back").disabled = !loaded || frame <= 0;
+  $("next").disabled = !loaded || frame >= lengthInFrames() - 1;
+  $("play").textContent = video.paused ? "播放" : "暂停";
+  buttons.forEach((b, i) => {
+    b.disabled = !stable || (i > 0 && !hit());
+    b.classList.toggle("set", marks[i] !== null);
+    b.querySelector("output").textContent = marks[i] === null ? "未标记" : "第 " + marks[i] + " 帧";
+  });
+  const issue = validate(marks, hit(), records);
+  $("save").disabled = !stable || Boolean(issue);
+  $("reset").disabled = marks.every(n => n === null);
+  $("total").textContent = issue || (hit()
+    ? "按下至回显 " + durations(marks, capture())[2].toFixed(2) + " ms"
+    : "单独计数，不计入耗时统计。");
+}
+function showFrame(n) {
+  frame = Math.max(0, Math.min(Math.round(n), lengthInFrames() - 1));
+  $("num").max = $("range").max = lengthInFrames() - 1;
+  $("range").value = frame;
+  if (document.activeElement !== $("num")) $("num").value = frame;
+  $("time").textContent = (frame / rate()).toFixed(3) + " s";
+  $("back").disabled = frame === 0;
+  $("next").disabled = frame === lengthInFrames() - 1;
+}
+function seek(n) {
+  if (!ready() || !validFps()) return;
+  video.pause();
+  showFrame(Number.isFinite(n) ? n : frame);
+  $("num").value = frame;
+  // A point inside the frame avoids rounding down at exact frame boundaries.
+  const t = (frame + 0.35) / rate();
+  pending = true;
+  video.currentTime = Math.min(t, video.duration - Math.min(0.001, video.duration / 4));
+  pending = video.seeking;
+  update();
+}
+function readPosition() {
+  if (ready() && validFps() && !pending && !video.seeking) {
+    showFrame(Math.floor(video.currentTime * rate() + 1e-6));
+  }
+}
+function resetMarks() {
+  marks = [null, null, null];
+  $("result").selectedIndex = 0;
+  update();
+}
+function mark(i) {
+  if (buttons[i].disabled || !video.paused || video.seeking || pending) return;
+  marks[i] = frame;
+  update();
+}
+function cell(row, value) {
+  row.insertCell().textContent = value;
+}
+function render() {
+  const hits = records.filter(r => r.ms);
+  $("count").textContent = records.length
+    ? "共 " + records.length + " 次，命中 " + hits.length + " 次，未命中或不确定 " + (records.length - hits.length) + " 次"
+    : "尚无记录";
+  $("stats").replaceChildren();
+  ["按下 → 手机", "手机 → 回显", "按下 → 回显"].forEach((name, i) => {
+    const row = $("stats").insertRow();
+    [name, ...stats(hits.map(r => r.ms[i]))].forEach(value => cell(row, value));
+  });
+  $("export").disabled = !records.length;
+  $("list").hidden = !records.length;
+  $("entries").replaceChildren();
+  records.forEach((r, i) => {
+    const row = $("entries").insertRow(0);
+    [r.result, ...r.marks, r.ms ? r.ms[2].toFixed(2) : null].forEach(v => cell(row, v ?? "—"));
+    const remove = document.createElement("button");
+    remove.textContent = "移除";
+    remove.setAttribute("aria-label", "移除第 " + r.marks[0] + " 帧的记录");
+    remove.onclick = () => {
+      records.splice(i, 1);
+      unsaved = records.length > 0;
+      update();
+      render();
+    };
+    row.insertCell().append(remove);
+  });
+}
+$("save").onclick = () => {
+  if ($("save").disabled || validate(marks, hit(), records)) return;
+  records.push({
+    capture: capture(), rate: rate(), result: $("result").value,
+    marks: marks.slice(), ms: hit() ? durations(marks, capture()) : null
+  });
+  unsaved = true;
+  resetMarks();
+  render();
+  message("已记录 " + records.length + " 次。继续标记下一次按下，结束后请导出 CSV。");
+};
+$("export").onclick = () => {
+  if (!records.length) return;
+  const file = new Blob([csv(records)], {type: "text/csv;charset=utf-8"});
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(file);
+  link.download = "LumaPort-" + new Date().toISOString().replace(/[:.]/g, "-") + ".csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  unsaved = false;
+  message("已请求导出 " + records.length + " 条记录，请确认文件已保存。未记录的标记不在文件内。");
+};
+$("pick").onclick = () => $("file").click();
+$("file").onchange = () => {
+  const file = $("file").files[0];
+  $("file").value = "";
+  if (!file) return;
+  if ((records.length || dirty()) && !confirm("更换录像会清空本段数据。确认已导出需要的记录并继续？")) return;
+  video.pause();
+  if (objectURL) URL.revokeObjectURL(objectURL);
+  objectURL = URL.createObjectURL(file);
+  video.src = objectURL;
+  pending = false;
+  records = [];
+  unsaved = false;
+  frame = 0;
+  $("range").max = $("range").value = $("num").value = "0";
+  $("time").textContent = "0.000 s";
+  $("empty").hidden = true;
+  message("正在本机读取录像…");
+  resetMarks();
+  render();
+};
+video.onloadedmetadata = () => {
+  if (!ready() || video.videoWidth === 0) {
+    video.removeAttribute("src");
+    video.load();
+    $("empty").hidden = false;
+    message("没有可用的视频轨道，请更换录像。", true);
+    update();
+    return;
+  }
+  message("左右方向键逐帧移动，按住 Shift 每次移动 10 帧。");
+  $("stage").focus({preventScroll:true});
+  if (validFps()) seek(0);
+  else update();
+};
+video.onerror = () => {
+  pending = false;
+  $("empty").hidden = false;
+  message("浏览器无法读取这段录像。请尝试恒定帧率的 H.264 MP4。", true);
+  update();
+};
+video.onloadeddata = update;
+video.onplay = update;
+video.onpause = () => { readPosition(); update(); };
+video.ontimeupdate = () => { if (!video.paused) readPosition(); };
+video.onseeking = update;
+video.onseeked = () => {
+  pending = false;
+  readPosition();
+  update();
+};
+$("play").onclick = async () => {
+  if (!video.paused) video.pause();
+  else {
+    if (frame >= lengthInFrames() - 1) seek(0);
+    try { await video.play(); }
+    catch (e) {
+      if (e.name !== "AbortError") message("播放失败，请检查录像格式。", true);
+      update();
+    }
+  }
+};
+$("range").oninput = () => seek($("range").valueAsNumber);
+$("num").onchange = () => seek($("num").valueAsNumber);
+$("back").onclick = () => seek(frame - 1);
+$("next").onclick = () => seek(frame + 1);
+$("reset").onclick = resetMarks;
+$("result").onchange = () => {
+  if (!hit()) marks[1] = marks[2] = null;
+  update();
+};
+buttons.forEach((button, i) => button.onclick = () => mark(i));
+sources.forEach(c => c.oninput = () => {
+  video.pause();
+  if (ready() && validFps()) seek(Math.floor(video.currentTime * rate()));
+  else update();
+});
+$("stage").onclick = () => $("stage").focus({preventScroll:true});
+document.addEventListener("keydown", e => {
+  if (!ready() || e.altKey || e.ctrlKey || e.metaKey || !validFps()) return;
+  if (e.target === $("num") && e.key === "Enter") {
+    e.preventDefault();
+    $("stage").focus({preventScroll:true});
+    return;
+  }
+  if (e.target.matches("input,select,summary")) return;
+  if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+    seek(frame + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 10 : 1));
+  } else if (e.key === "1" || e.key === "2" || e.key === "3") {
+    mark(Number(e.key) - 1);
+    $("stage").focus({preventScroll:true});
+  } else if (e.target.matches("button")) return;
+  else if (e.key === " ") $("play").click();
+  else if (e.key === "Enter") $("save").click();
+  else return;
+  e.preventDefault();
+});
+window.addEventListener("beforeunload", e => {
+  if (dirty()) {
+    e.preventDefault();
+    e.returnValue = true;
+  }
+});
+update();
+render();
+</script>
+</body>
+</html>
