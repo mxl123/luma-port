@@ -23,40 +23,83 @@ impl Desktop {
         app.stop = Some(tokio::sync::oneshot::channel().0);
         app.server = Some(Ok(app.prefs.port));
         if let Some(count) = replay {
+            app.panel = Some(Page::Desk);
             app.replay = Some(Replay::start(ctx.clone(), app.hub.video.clone(), count));
             app.device = Some(json!({"route":"ble", "calibrated":true, "endpoint":"Test pattern"}));
             app.manual_size_override = true;
+        } else if std::env::var_os("LUMAPORT_TEST_FILM").is_some() {
+            app.motion.enabled = true;
+            app.motion.demo_time = Some(0.);
         }
         app
     }
 
     fn preview_pattern(&mut self, pending: bool) {
-        self.page = Page::Desk;
+        self.panel = Some(Page::Desk);
+        self.manual_size_override = true;
         self.compatibility = pending;
         self.air = if pending { "待确认" } else { "正在投屏" }.into();
         self.detected_model = Some("iPhone 16 Plus".into());
         self.device = Some(json!({"route":"ble","ble":"secured","calibrated":true,
             "endpoint": if cfg!(windows) { "COM4" } else { "/dev/cu.usbmodem1101" }}));
         self.hub.video.reset(pending);
-        let img = image::RgbImage::from_fn(860, 1864, |x, y| {
-            let (x, y) = (x as i32 - 430, y as i32 - 932);
-            let r = x * x + y * y;
-            let color = if (110 * 110..124 * 124).contains(&r) {
-                [76, 216, 194]
-            } else if r < 50 * 50 {
-                [255, 181, 76]
-            } else if (430 * 430..433 * 433).contains(&r) || x.abs() < 2 || y.abs() < 2 {
-                [70, 131, 145]
-            } else if x % 86 == 0 || y % 86 == 0 {
-                [35, 79, 95]
-            } else {
-                [13, 48, 66]
-            };
-            image::Rgb(color)
-        });
+        let img = image::load_from_memory(include_bytes!("../../assets/brand/demo.png"))
+            .expect("bundled test screen")
+            .into_rgb8();
         self.hub
             .video
             .publish_with_bytes(860, 1864, img.into_raw(), 0, Duration::from_millis(2));
+    }
+
+    // Save frames produced by the real renderer. No desktop capture is needed.
+    fn movie(&mut self, ctx: &Context, folder: &std::path::Path) {
+        const FRAMES: usize = 315;
+        if ctx.will_discard() {
+            return;
+        }
+        let done = ctx.input(|i| {
+            let mut done = false;
+            for event in &i.events {
+                if let Event::Screenshot {
+                    image, user_data, ..
+                } = event
+                {
+                    if let Some(n) = user_data
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.downcast_ref::<usize>())
+                    {
+                        let path = folder.join(format!("{n:04}.rgba"));
+                        std::fs::write(path, image.as_raw()).unwrap();
+                        done |= *n + 1 == FRAMES;
+                    }
+                }
+            }
+            done
+        });
+        if done {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if self.debug_frame < FRAMES {
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new(self.debug_frame)));
+            self.debug_frame += 1;
+            match self.debug_frame {
+                81 => self.pin_visible = true,
+                129 => {
+                    self.pin_visible = false;
+                    self.panel = Some(Page::Desk);
+                    self.device = Some(json!({"route":"ble","calibrated":true}));
+                }
+                170 => self.preview_pattern(false),
+                217 => self.pause(true),
+                249 => self.pause(false),
+                277 => self.open_panel(None),
+                _ => {}
+            }
+            self.motion.demo_time = Some(self.debug_frame as f64 / 30.);
+        }
+        ctx.request_repaint();
     }
 
     pub(super) fn snapshot(&mut self, ctx: &Context) {
@@ -75,6 +118,13 @@ impl Desktop {
                 std::fs::write(file, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
+            return;
+        }
+        if self.motion.demo_time.is_some() {
+            self.movie(ctx, std::path::Path::new(&dir));
+            return;
+        }
+        if std::env::var_os("LUMAPORT_TEST_WINDOW").is_some() {
             return;
         }
         self.debug_frame += 1;
@@ -109,23 +159,26 @@ impl Desktop {
                     else {
                         continue;
                     };
-                    let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
                     let path = std::path::Path::new(&dir).join(format!("{name}.png"));
                     image::save_buffer(
                         path,
-                        &bytes,
+                        image.as_raw(),
                         image.width() as u32,
                         image.height() as u32,
                         image::ColorType::Rgba8,
                     )
                     .unwrap();
+                    if std::env::var_os("LUMAPORT_TEST_NATIVE").is_some() {
+                        // Give the external title-bar check a stable OS surface.
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                 }
             }
         });
         match self.debug_frame {
-            6 => self.page = Page::Board,
+            6 => self.panel = Some(Page::Settings),
             12 => {
-                self.page = Page::Mcp;
+                self.panel = Some(Page::Mcp);
                 for (key, ms) in [
                     ("screen_info", 1),
                     ("screenshot", 6),
@@ -137,7 +190,7 @@ impl Desktop {
             }
             18 => {
                 self.hub.activity.clear();
-                self.page = Page::Desk;
+                self.panel = Some(Page::Desk);
                 self.wifi = true;
             }
             24 => {
@@ -161,15 +214,14 @@ impl Desktop {
             }
             48 => {
                 self.preview_pattern(false);
-                self.focus = true;
+                self.panel = None;
             }
             54 => {
-                self.focus = false;
-                self.page = Page::Board;
+                self.panel = Some(Page::Settings);
                 self.show_diagnostics = true;
             }
             60 => {
-                self.page = Page::Desk;
+                self.panel = Some(Page::Desk);
                 self.show_diagnostics = false;
                 self.shortcut_keys = true;
             }

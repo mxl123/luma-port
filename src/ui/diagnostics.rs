@@ -12,6 +12,10 @@ pub(super) struct PreviewWindow {
 }
 
 impl PreviewWindow {
+    pub(super) fn shows(&self, epoch: u64) -> bool {
+        self.epoch == Some(epoch)
+    }
+
     pub(super) fn register(&mut self, frame: &VideoFrame) {
         let skipped = if self.epoch == Some(frame.epoch) {
             frame.seq.saturating_sub(self.last + 1)
@@ -89,6 +93,30 @@ impl Desktop {
             concat!("v", env!("CARGO_PKG_VERSION")),
             false,
         );
+        let max_body = (ui.ctx().content_rect().height() - 152.).max(130.);
+        ScrollArea::vertical()
+            .id_salt("diagnostic_body")
+            .max_height(max_body)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                self.diagnostics_body(ui);
+            });
+        ui.horizontal(|ui| {
+            if ui.button("复制诊断数据").clicked() {
+                ui.ctx()
+                    .copy_text(serde_json::to_string_pretty(&self.report()).unwrap());
+                self.toast("已复制诊断数据");
+                ui.close();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("关闭").clicked() {
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn diagnostics_body(&self, ui: &mut Ui) {
         let c = colors(ui);
         if let Ok(frame) = self.hub.video.latest() {
             ui.label(format!(
@@ -152,19 +180,6 @@ impl Desktop {
             ui,
             "仅统计最近 120 帧和各 64 条指令与操作。复制内容不含地址、密钥、输入内容或画面。",
         );
-        ui.horizontal(|ui| {
-            if ui.button("复制诊断数据").clicked() {
-                ui.ctx()
-                    .copy_text(serde_json::to_string_pretty(&self.report()).unwrap());
-                self.toast("已复制诊断数据");
-                ui.close();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("关闭").clicked() {
-                    ui.close();
-                }
-            });
-        });
     }
 }
 

@@ -65,7 +65,7 @@ fn main() -> eframe::Result {
     let _active = rt.enter();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/icon.png"))
         .expect("bundled LumaPort icon");
-    let initial = [1088.0, 748.0];
+    let initial = [960.0, 690.0];
     #[cfg(debug_assertions)]
     let initial = std::env::var("LUMAPORT_TEST_SIZE")
         .ok()
@@ -75,10 +75,12 @@ fn main() -> eframe::Result {
         })
         .unwrap_or(initial);
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size(initial)
-            .with_min_inner_size([840., 610.])
-            .with_icon(icon),
+        viewport: ui::viewport(
+            eframe::egui::ViewportBuilder::default()
+                .with_inner_size(initial)
+                .with_min_inner_size([720., 390.])
+                .with_icon(icon),
+        ),
         ..Default::default()
     };
     #[cfg(debug_assertions)]

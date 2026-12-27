@@ -16,36 +16,35 @@ pub struct Palette {
 }
 
 const LIGHT: Palette = Palette {
-    canvas: Color32::from_rgb(244, 247, 248),
-    panel: Color32::WHITE,
-    text: Color32::from_rgb(20, 39, 51),
-    secondary: Color32::from_rgb(85, 103, 114),
-    line: Color32::from_black_alpha(28),
-    control: Color32::from_rgb(240, 244, 245),
-    track: Color32::from_rgb(233, 239, 240),
+    canvas: Color32::from_rgb(236, 236, 238),
+    panel: Color32::from_rgb(243, 243, 245),
+    text: Color32::from_rgb(27, 28, 31),
+    secondary: Color32::from_rgb(94, 96, 104),
+    line: Color32::from_black_alpha(29),
+    control: Color32::from_rgb(254, 254, 255),
+    track: Color32::from_rgb(227, 227, 230),
     selected: Color32::WHITE,
-    accent: Color32::from_rgb(0, 109, 104),
-    online: Color32::from_rgb(10, 152, 101),
-    error: Color32::from_rgb(198, 45, 40),
+    accent: Color32::from_rgb(38, 39, 43),
+    online: Color32::from_rgb(12, 135, 84),
+    error: Color32::from_rgb(177, 39, 34),
 };
 
 pub const DARK: Palette = Palette {
-    canvas: Color32::from_rgb(16, 25, 32),
-    panel: Color32::from_rgb(25, 36, 44),
-    text: Color32::from_rgb(236, 246, 247),
-    secondary: Color32::from_rgb(166, 185, 196),
-    line: Color32::from_rgba_premultiplied(34, 34, 34, 34),
-    control: Color32::from_rgb(41, 55, 64),
-    track: Color32::from_rgb(15, 26, 34),
-    selected: Color32::from_rgb(51, 71, 82),
-    accent: Color32::from_rgb(103, 225, 208),
-    online: Color32::from_rgb(66, 214, 155),
-    error: Color32::from_rgb(255, 112, 106),
+    canvas: Color32::from_rgb(28, 29, 33),
+    panel: Color32::from_rgb(36, 37, 42),
+    text: Color32::from_rgb(241, 241, 244),
+    secondary: Color32::from_rgb(187, 188, 198),
+    line: Color32::from_rgba_premultiplied(36, 36, 36, 36),
+    control: Color32::from_rgb(49, 50, 57),
+    track: Color32::from_rgb(24, 25, 29),
+    selected: Color32::from_rgb(63, 64, 72),
+    accent: Color32::from_rgb(233, 233, 239),
+    online: Color32::from_rgb(94, 212, 155),
+    error: Color32::from_rgb(255, 136, 129),
 };
 
-pub const INSET: i8 = 20;
-pub const ROW_HEIGHT: f32 = 30.;
-pub const TEAL: Color32 = Color32::from_rgb(0, 113, 107);
+pub const ROW_HEIGHT: f32 = 32.;
+pub const SIGNAL: Color32 = Color32::from_rgb(255, 90, 31);
 pub const RED: Color32 = Color32::from_rgb(207, 49, 42);
 
 pub fn palette(dark: bool) -> Palette {
@@ -158,11 +157,15 @@ pub fn setup(ctx: &Context) {
             v.extreme_bg_color = c.control;
             v.hyperlink_color = c.accent;
             v.error_fg_color = c.error;
-            v.selection.bg_fill = c.accent.gamma_multiply(0.22);
+            v.selection.bg_fill = c.track.lerp_to_gamma(c.accent, 0.19);
             v.selection.stroke = Stroke::new(1_f32, c.accent);
             v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, c.line);
             for (widget, fill, stroke) in [
-                (&mut v.widgets.inactive, c.control, Stroke::NONE),
+                (
+                    &mut v.widgets.inactive,
+                    c.control,
+                    Stroke::new(1_f32, c.line),
+                ),
                 (&mut v.widgets.hovered, c.track, Stroke::new(1_f32, c.line)),
                 (&mut v.widgets.active, c.track, Stroke::new(1_f32, c.accent)),
                 (&mut v.widgets.open, c.track, Stroke::new(1_f32, c.accent)),
@@ -174,7 +177,7 @@ pub fn setup(ctx: &Context) {
                 widget.corner_radius = 7.into();
                 widget.expansion = 0.;
             }
-            style.spacing.item_spacing = vec2(8., 9.);
+            style.spacing.item_spacing = vec2(8., 8.);
             style.animation_time = 0.1;
             style.spacing.button_padding = vec2(10., 5.);
             style.spacing.interact_size.y = ROW_HEIGHT;
@@ -190,14 +193,87 @@ pub fn heading(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("heading".into()))
 }
 
-pub fn primary(ui: &mut Ui, label: &str) -> Response {
-    let button = if ui.is_enabled() {
-        Button::new(RichText::new(label).color(Color32::WHITE)).fill(TEAL)
+pub fn digits(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("digits".into()))
+}
+
+pub fn spaced(
+    p: &Painter,
+    text: &str,
+    font_id: FontId,
+    extra_letter_spacing: f32,
+    color: Color32,
+) -> std::sync::Arc<Galley> {
+    let mut job = text::LayoutJob::default();
+    job.append(
+        text,
+        0.,
+        TextFormat {
+            font_id,
+            extra_letter_spacing,
+            color,
+            ..Default::default()
+        },
+    );
+    p.layout_job(job)
+}
+
+pub fn prominent(ui: &mut Ui, label: &str, size: Vec2) -> Response {
+    if !ui.is_enabled() {
+        return ui.add(Button::new(label).min_size(size));
+    }
+    let c = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let pressed = response.is_pointer_button_down_on();
+    let animate = ui.style().animation_time > 0.;
+    let hover = response.hovered() || pressed;
+    let amount = if animate {
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), hover, 0.15)
     } else {
-        Button::new(label)
+        f32::from(hover)
     };
-    ui.vertical_centered(|ui| ui.add(button.min_size(vec2(ui.available_width(), 34.))))
-        .inner
+    let over = if ui.visuals().dark_mode {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(17, 18, 20)
+    };
+    let fill = c.accent.lerp_to_gamma(over, amount);
+    let rect = rect.translate(vec2(0., f32::from(pressed && animate)));
+    let radius = if size.y > 40. { 12 } else { 8 };
+    let p = ui.painter();
+    if !pressed && size.y > 40. {
+        let shadow = Shadow {
+            offset: [0, 8],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        };
+        p.add(shadow.as_shape(rect.shrink(8.), radius - 8));
+    }
+    p.rect_filled(rect, radius, fill);
+    if response.has_focus() {
+        p.rect_stroke(
+            rect.expand(3.),
+            radius + 1,
+            Stroke::new(1.5_f32, c.text),
+            StrokeKind::Outside,
+        );
+    }
+    let text = spaced(
+        p,
+        label,
+        heading(14.),
+        if size.y > 40. { 1.12 } else { 0.36 },
+        c.panel,
+    );
+    p.galley(rect.center() - text.size() * 0.5, text, c.panel);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub fn primary(ui: &mut Ui, label: &str) -> Response {
+    prominent(ui, label, vec2(ui.available_width(), 36.))
 }
 
 pub fn note(ui: &mut Ui, label: impl Into<String>) {
@@ -234,8 +310,8 @@ pub fn segments<T: Copy + PartialEq>(
 ) -> Option<T> {
     let c = colors(ui);
     let (track, group) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
-    ui.painter().rect_filled(track, 8, c.track);
-    let inner = track.shrink(2.);
+    ui.painter().rect_filled(track, 10, c.track);
+    let inner = track.shrink(3.);
     let w = inner.width() / choices.len() as f32;
     let mut clicked = None;
     for (i, &(value, text)) in choices.iter().enumerate() {
@@ -254,8 +330,8 @@ pub fn segments<T: Copy + PartialEq>(
                 spread: 0,
                 color: Color32::from_black_alpha(33),
             };
-            ui.painter().add(shadow.as_shape(rect, 6));
-            ui.painter().rect_filled(rect, 6, c.selected);
+            ui.painter().add(shadow.as_shape(rect, 7));
+            ui.painter().rect_filled(rect, 7, c.selected);
         } else if response.hovered() {
             ui.painter().rect_filled(rect, 6, c.control);
         }
@@ -272,7 +348,7 @@ pub fn segments<T: Copy + PartialEq>(
             } else {
                 FontId::proportional(13.)
             },
-            if selected { c.accent } else { c.text },
+            if selected { c.accent } else { c.secondary },
         );
         if response.clicked() && !selected {
             clicked = Some(value);
@@ -282,7 +358,7 @@ pub fn segments<T: Copy + PartialEq>(
 }
 
 pub fn refresh(ui: &mut Ui) -> Response {
-    let response = ui.add(Button::new("").min_size(Vec2::splat(30.)));
+    let response = ui.add(Button::new("").min_size(Vec2::splat(32.)));
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "刷新串口"));
     let center = response.rect.center();
     let stroke = Stroke::new(1.5_f32, colors(ui).text);
@@ -305,13 +381,14 @@ pub enum Icon {
     Terminal,
     Pointer,
     Keyboard,
+    Capture,
     Shield,
     Home,
     Panel,
-    Key,
+    Stop,
+    Settings,
     Sliders,
     Clock,
-    Power,
     Focus,
 }
 
@@ -319,7 +396,7 @@ impl Icon {
     pub fn paint(self, p: &Painter, center: Pos2, size: f32, color: Color32) {
         let k = size / 20.;
         let pos = |x: f32, y: f32| center + vec2(x - 10., y - 10.) * k;
-        let pen = Stroke::new(1.55_f32 * k, color);
+        let pen = Stroke::new(1.5_f32 * k, color);
         let line = |a: f32, b: f32, c: f32, d: f32| {
             p.line_segment([pos(a, b), pos(c, d)], pen);
         };
@@ -339,8 +416,18 @@ impl Icon {
         };
         match self {
             Self::Mirror => {
-                rect(6., 6., 12., 10., 2.);
-                poly(&[(3., 13.), (2., 12.), (2., 5.), (3.5, 3.5), (13., 3.5)]);
+                rect(2., 3., 16., 11., 2.);
+                line(6., 17., 14., 17.);
+            }
+            Self::Capture => {
+                for (x, y) in [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)] {
+                    poly(&[
+                        (10. + 3. * x, 10. + 7. * y),
+                        (10. + 7. * x, 10. + 7. * y),
+                        (10. + 7. * x, 10. + 3. * y),
+                    ]);
+                }
+                p.circle_filled(center, 2. * k, color);
             }
             Self::Keyboard => {
                 rect(1.0, 4., 18., 12., 2.);
@@ -352,13 +439,17 @@ impl Icon {
                 line(6.6, 13.1, 13.4, 13.1);
             }
             Self::Board => {
-                rect(4., 4., 12., 12., 2.);
-                rect(8., 8., 4., 4., 1.);
+                rect(5., 5., 10., 10., 1.5);
+                p.rect_filled(
+                    Rect::from_center_size(center, Vec2::splat(k * 4.)),
+                    0,
+                    color,
+                );
                 for a in [7., 13.] {
-                    line(a, 1.6, a, 4.);
-                    line(a, 16., a, 18.4);
-                    line(1.6, a, 4., a);
-                    line(16., a, 18.4, a);
+                    line(a, 2., a, 5.);
+                    line(a, 15., a, 18.);
+                    line(2., a, 5., a);
+                    line(15., a, 18., a);
                 }
             }
             Self::Terminal => {
@@ -367,8 +458,16 @@ impl Icon {
                 line(10., 13., 14., 13.);
             }
             Self::Pointer => {
-                poly(&[(3., 2.), (17., 9.), (11.5, 11.), (9., 17.), (3., 2.)]);
-                line(12., 12., 17., 17.);
+                poly(&[
+                    (2.5, 2.),
+                    (17.5, 8.),
+                    (11.5, 10.),
+                    (17., 16.),
+                    (14.8, 18.),
+                    (9.5, 12.),
+                    (7.5, 17.),
+                    (2.5, 2.),
+                ]);
             }
             Self::Shield => {
                 poly(&[
@@ -401,11 +500,13 @@ impl Icon {
                 rect(1., 3., 18., 14., 2.5);
                 line(12.5, 3., 12.5, 17.);
             }
-            Self::Key => {
-                p.circle_stroke(pos(6., 10.), 4., pen);
-                line(10., 10., 18., 10.);
-                line(14., 10., 14., 13.);
-                line(17.5, 10., 17.5, 14.);
+            Self::Stop => rect(5.5, 5.5, 9., 9., 1.),
+            Self::Settings => {
+                p.circle_stroke(center, 2.7 * k, pen);
+                for n in 0..8 {
+                    let axis = Vec2::angled(n as f32 * std::f32::consts::FRAC_PI_4) * k;
+                    p.line_segment([center + axis * 5.7, center + axis * 8.4], pen);
+                }
             }
             Self::Sliders => {
                 for (x, y) in [(7., 6.), (13., 14.)] {
@@ -417,19 +518,6 @@ impl Icon {
             Self::Clock => {
                 p.circle_stroke(center, 7.7 * k, pen);
                 poly(&[(10., 5.), (10., 10.), (13.5, 12.)]);
-            }
-            Self::Power => {
-                line(10., 1.5, 10., 10.);
-                p.add(Shape::line(
-                    (0..=28)
-                        .map(|i| {
-                            center
-                                + vec2(0., k)
-                                + Vec2::angled(-0.94 + i as f32 * 5.02 / 28.) * 7.3 * k
-                        })
-                        .collect(),
-                    pen,
-                ));
             }
             Self::Focus => {
                 p.circle_stroke(center, 6.4 * k, pen);
@@ -450,7 +538,7 @@ pub fn symbol(ui: &mut Ui, icon: Icon, color: Color32) {
 pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> Response {
     let response = ui.add(
         Button::new("")
-            .min_size(Vec2::splat(30.))
+            .min_size(Vec2::splat(32.))
             .frame_when_inactive(false),
     );
     icon.paint(ui.painter(), response.rect.center(), 19., colors(ui).text);
@@ -475,6 +563,24 @@ pub fn section(ui: &mut Ui, icon: Icon, title: &str, detail: &str, ready: bool) 
             }
         });
     });
+}
+
+pub fn toolbar_button(ui: &mut Ui, label: &str, width: f32, icon: Icon) -> Response {
+    let c = colors(ui);
+    let id = ui.make_persistent_id(label);
+    let btn = Button::new((
+        Atom::custom(id, Vec2::splat(16.)),
+        RichText::new(label)
+            .extra_letter_spacing(0.26)
+            .color(c.secondary),
+    ))
+    .min_size(vec2(width, 32.))
+    .frame_when_inactive(false)
+    .atom_ui(ui);
+    if let Some(rect) = btn.rect(id) {
+        icon.paint(ui.painter(), rect.center(), 16., c.secondary);
+    }
+    btn.response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 pub fn action_button(ui: &mut Ui, label: &str, width: f32, icon: Icon) -> Response {

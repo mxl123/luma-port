@@ -137,17 +137,25 @@ impl Desktop {
             self.input.scroll = None;
         }
         if let Some((stream, time, at)) = self.input.ripple {
-            let t = time.elapsed().as_secs_f32() / 0.24;
+            let t = motion::ease_out(time.elapsed().as_secs_f32() / 0.60);
             if stream == frame.epoch && t < 1. && image.contains(at) {
-                let color = Color32::from_rgb(85, 235, 206).gamma_multiply(1. - t);
+                let color = SIGNAL.gamma_multiply(1. - t);
                 ui.painter_at(image)
-                    .circle_stroke(at, 10. + 12. * t, Stroke::new(2.2_f32, color));
+                    .circle_stroke(at, 18. * (0.30 + t), Stroke::new(2_f32, color));
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             } else {
                 self.input.ripple = None;
             }
         }
         let pixels = frame.rgb.dimensions();
+        if input.hovered() && image.contains(pos) {
+            let map = frame.map(self.hub.size());
+            if !map.landscape() && project(pos, image, pixels, &map).is_some() {
+                ui.ctx().set_cursor_icon(CursorIcon::None);
+                let p = ui.painter_at(image);
+                super::illustration::cursor(&p, pos);
+            }
+        }
         if pressed && input.hovered() && self.pointer_down.is_none() {
             if self.task.is_some() {
                 self.toast("上个操作还在执行，本次未发送");
@@ -221,7 +229,10 @@ impl Desktop {
         if released {
             self.input.pending = Some(capture.gesture.clone());
             self.pointer_down = None;
-            self.input.ripple = Some((frame.epoch, Instant::now(), at));
+            self.input.ripple = self
+                .motion
+                .enabled
+                .then(|| (frame.epoch, Instant::now(), at));
             ui.ctx().request_repaint();
         }
     }

@@ -1,3 +1,5 @@
+mod chrome;
+mod controls;
 #[cfg(debug_assertions)]
 mod demo;
 mod diagnostics;
@@ -6,12 +8,15 @@ mod input;
 mod jobs;
 #[cfg(target_os = "macos")]
 mod mac_activity;
+mod motion;
 use jobs::Task;
 mod panel;
 mod stage;
 #[cfg(test)]
 pub(crate) mod tests;
 mod theme;
+mod window;
+pub(crate) use window::viewport;
 
 use crate::{
     board,
@@ -37,7 +42,7 @@ use theme::*;
 #[derive(PartialEq, Eq, Clone, Copy, Hash)]
 enum Page {
     Desk,
-    Board,
+    Settings,
     Mcp,
 }
 
@@ -61,6 +66,8 @@ enum Msg {
 struct BoardUi {
     ports: Vec<board::Port>,
     scanning: bool,
+    expanded: bool,
+    pointer_open: bool,
     last_scan: Option<Instant>,
     address: String,
     key: String,
@@ -79,7 +86,7 @@ pub struct Desktop {
     prefs: Settings,
     writer: Option<crate::settings::Writer>,
     ctx: Context,
-    page: Page,
+    panel: Option<Page>,
     server: Option<Result<u16>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     display: Arc<receiver::AdaptiveDisplay>,
@@ -107,6 +114,8 @@ pub struct Desktop {
     auto_cal_attempt: Option<(u64, Size)>,
     auto_cal_note: Option<String>,
     stage_rect: Option<Rect>,
+    motion: motion::Motion,
+    artwork: illustration::Artwork,
     preview: Option<TextureHandle>,
     seq: u64,
     pointer_down: Option<input::Capture>,
@@ -115,7 +124,6 @@ pub struct Desktop {
     typed: Arc<AtomicUsize>,
     refocus_text: bool,
     shortcut_keys: bool,
-    focus: bool,
     show_diagnostics: bool,
     preview_window: diagnostics::PreviewWindow,
     #[cfg(target_os = "macos")]
@@ -139,6 +147,10 @@ impl eframe::App for StartupNotice {
         CentralPanel::default()
             .frame(Frame::new().fill(c.canvas))
             .show(ctx, |ui| {
+                let bar = ui
+                    .max_rect()
+                    .with_max_y(ui.max_rect().top() + window::height(ui));
+                window::titlebar(ui, bar, bar.right(), false);
                 let (title, tip) = if self.already_running {
                     (
                         "LumaPort 已在运行",
@@ -167,6 +179,7 @@ impl eframe::App for StartupNotice {
 impl Desktop {
     pub fn open(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
         setup(&cc.egui_ctx);
+        window::install(cc);
         #[cfg(debug_assertions)]
         if let Ok(folder) = std::env::var("LUMAPORT_LAYOUT_TEST") {
             let mut app = Self::demo(&cc.egui_ctx, folder.into());
@@ -223,6 +236,10 @@ impl Desktop {
         prefs: Settings,
         error: Option<String>,
     ) -> Self {
+        let motion = motion::Motion::new();
+        if !motion.enabled {
+            ctx.all_styles_mut(|s| s.animation_time = 0.);
+        }
         let hub = Hub::new(dir, prefs.size);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
@@ -233,7 +250,7 @@ impl Desktop {
             size: prefs.size,
             synced_size: prefs.size,
             profiles: Vec::new(),
-            page: Page::Desk,
+            panel: None,
             server: None,
             stop: None,
             display: Arc::new(receiver::AdaptiveDisplay::new(prefs.quality)),
@@ -264,6 +281,8 @@ impl Desktop {
             auto_cal_attempt: None,
             auto_cal_note: None,
             stage_rect: None,
+            motion,
+            artwork: illustration::Artwork::new(ctx),
             preview: None,
             seq: 0,
             pointer_down: None,
@@ -272,7 +291,6 @@ impl Desktop {
             typed: Arc::default(),
             refocus_text: false,
             shortcut_keys: false,
-            focus: false,
             show_diagnostics: false,
             preview_window: Default::default(),
             #[cfg(target_os = "macos")]
@@ -644,6 +662,19 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
+        // A 720p display at 150% can leave only about 400 logical points
+        // after Windows reserves the taskbar and window decorations.
+        #[cfg(windows)]
+        if ctx.cumulative_frame_nr() == 0 && self._instance.is_some() {
+            let small = ctx.input(|i| {
+                i.viewport()
+                    .monitor_size
+                    .is_some_and(|size| size.y < 772. || size.x < 980.)
+            });
+            if small {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+        }
         self.render(ctx);
     }
 
@@ -678,10 +709,7 @@ impl Desktop {
             self.save();
         }
         self.poll();
-        if self.focus
-            || self.page != Page::Desk
-            || ctx.input(|i| !i.focused || i.pointer.any_pressed())
-        {
+        if self.panel != Some(Page::Desk) || ctx.input(|i| !i.focused || i.pointer.any_pressed()) {
             self.refocus_text = false;
         }
         if self.hub.control.take_link_loss() && self.device.is_some() {
@@ -694,9 +722,8 @@ impl Desktop {
             .last_scan
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
             && self.task.is_none()
-            && !self.focus
-            && (self.page == Page::Board
-                || (self.page == Page::Desk && self.device.is_none() && !self.wifi))
+            && (self.panel == Some(Page::Settings)
+                || (self.panel == Some(Page::Desk) && self.device.is_none() && !self.wifi))
         {
             self.refresh_ports(false);
         }
@@ -723,18 +750,20 @@ impl Desktop {
             self.toast("正在写入控制板，请等待完成后再关闭");
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.pause(true);
-            self.focus = false;
+            if self.device.is_some() || self.task.is_some() {
+                // Emergency stop must never resize or move the target under the pointer.
+                self.pause(true);
+            } else if !self.show_diagnostics {
+                self.open_panel(None);
+            }
+        }
+        if !self.show_diagnostics
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma))
+        {
+            self.open_panel(Some(Page::Settings));
         }
         let c = palette(ctx.style().visuals.dark_mode);
         // Never add bottom panels that steal CentralPanel height and resize the mirrored screen.
-        if !self.focus {
-            SidePanel::right("settings")
-                .exact_width((ctx.content_rect().width() * 0.33).clamp(340., 376.))
-                .resizable(false)
-                .frame(Frame::new().fill(c.panel).inner_margin(INSET))
-                .show(ctx, |ui| self.inspector(ui));
-        }
         CentralPanel::default()
             .frame(Frame::new().fill(c.canvas))
             .show(ctx, |ui| self.stage(ui));

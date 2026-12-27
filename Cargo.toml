@@ -20,6 +20,7 @@ fast_image_resize = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 openh264 = "0.9"
 rand = "0.9"
+raw-window-handle = "0.6.2"
 rmcp = { version = "3.16", features = ["server", "transport-streamable-http-server", "macros"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -36,9 +37,11 @@ iphone-mcp-vision = { path = "vendor/tapveo/crates/iphone-mcp-vision" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility", "NSView", "NSWindow", "NSResponder", "NSToolbar"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi"] }
 # Keep the existing GL renderer available for older systems, but a Windows
 # desktop with a generic WGL driver still needs a working preview.
 eframe = { version = "0.33", default-features = false, features = ["wgpu"] }

@@ -49,6 +49,12 @@ impl Task {
 }
 
 impl Desktop {
+    pub(super) fn visible_task(&self) -> Option<Task> {
+        self.task.filter(|task| {
+            *task != Task::CheckRoute && self.task_start.elapsed() >= Duration::from_millis(120)
+        })
+    }
+
     pub(super) fn job(
         &mut self,
         label: Task,
@@ -78,7 +84,7 @@ impl Desktop {
     }
 
     pub(super) fn refresh_ports(&mut self, manual: bool) {
-        if self.board.scanning || self.board.progress.is_some() {
+        if self._instance.is_none() || self.board.scanning || self.board.progress.is_some() {
             return;
         }
         self.board.scanning = true;
@@ -289,6 +295,8 @@ impl Desktop {
         self.typing.clear();
         self.refocus_text = false;
         self.shortcut_keys = false;
+        self.board.expanded = false;
+        self.board.pointer_open = false;
         self.device = None;
         self.route_check = None;
         self.auto_cal_attempt = None;

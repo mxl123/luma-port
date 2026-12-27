@@ -9,13 +9,9 @@ pub(super) fn preview_image(w: u32, h: u32, pixels: &[u8]) -> ColorImage {
     image
 }
 
-fn tool(ui: &mut Ui, label: &str, color: Color32) -> Response {
-    ui.add(Button::new(RichText::new(label).color(color)).frame_when_inactive(false))
-}
-
-fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
+pub(super) fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
     let (action, color) = if paused {
-        ("恢复操控", c.accent)
+        ("恢复操控", c.panel)
     } else {
         ("暂停操控", c.text)
     };
@@ -24,7 +20,10 @@ fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
         Atom::custom(id, Vec2::splat(13.)),
         RichText::new(action).color(color),
     ))
-    .frame_when_inactive(false)
+    .min_size(vec2(118., ui.available_height().clamp(32., 40.)))
+    .corner_radius(10)
+    .fill(if paused { c.accent } else { c.panel })
+    .stroke(Stroke::new(1_f32, c.line))
     .atom_ui(ui);
     if let Some(icon) = button.rect(id) {
         let center = icon.center();
@@ -48,9 +47,11 @@ fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
             }
         }
     }
-    button
-        .response
-        .on_hover_text("Esc 暂停新的手机输入，仍可查看画面")
+    button.response.on_hover_text(if paused {
+        "恢复手机输入"
+    } else {
+        "Esc 暂停新的手机输入，仍可查看画面"
+    })
 }
 
 impl Desktop {
@@ -89,223 +90,292 @@ impl Desktop {
                 self.mirror_activity = None;
             }
         }
-        let paused = self.hub.control.paused();
-        if live {
-            ui.set_style(ui.ctx().style_of(Theme::Dark));
-        }
         let c = colors(ui);
-        let compact = live && self.focus;
-        let header = if compact {
-            38.
-        } else if live {
-            48.
-        } else {
-            66.
-        };
-        let footer = if compact {
-            34.
-        } else if live {
-            42.
-        } else {
-            56.
-        };
-        let view = Rect::from_min_max(area.min + vec2(0., header), area.max - vec2(0., footer));
+        let top = window::height(ui);
+        let bottom = if area.height() < 540. { 40. } else { 48. };
+        let body = Rect::from_min_max(area.min + vec2(0., top), area.max - vec2(0., bottom));
+        let divider = Stroke::new(1_f32, c.line);
         let p = ui.painter_at(area);
+        p.hline(area.x_range(), body.top(), divider);
+        p.hline(area.x_range(), body.bottom(), divider);
+
+        let motion = self.motion.sample(
+            ui.ctx(),
+            self.panel.is_some(),
+            self.pin_visible && !self.compatibility,
+            frame.as_ref().map(|f| f.epoch),
+            self.stop.is_some(),
+        );
+        motion.repaint(ui.ctx());
+        let view = self.inspector_view(ui, body, motion.panel);
+        self.stage_rect = Some(view);
         if let Some(f) = &frame {
-            p.rect_filled(area, 0, Color32::from_rgb(9, 15, 20));
-            let dims = f.rgb.dimensions();
-            if self.seq != f.seq {
-                let img = preview_image(dims.0, dims.1, f.rgb.as_raw());
-                if let Some(t) = &mut self.preview {
-                    if t.size() == img.size {
-                        t.set_partial([0, 0], img, TextureOptions::LINEAR);
-                    } else {
-                        t.set(img, TextureOptions::LINEAR);
-                    }
-                } else {
-                    self.preview =
-                        Some(ui.ctx().load_texture("mirror", img, TextureOptions::LINEAR));
-                }
-                self.seq = f.seq;
-                self.preview_window.register(f);
-            }
-            let original = vec2(dims.0 as f32, dims.1 as f32);
-            let scale = (view.width() / original.x).min(view.height() / original.y);
-            let raw = Rect::from_center_size(view.center(), original * scale);
-            let ppp = ui.ctx().pixels_per_point().max(1.0);
-            let snap = |v: f32| (v * ppp).round() / ppp;
-            let image = Rect::from_min_max(
-                pos2(snap(raw.min.x), snap(raw.min.y)),
-                pos2(snap(raw.max.x), snap(raw.max.y)),
-            );
-            if let Some(tex) = &self.preview {
-                p.image(
-                    tex.id(),
-                    image,
-                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                    Color32::WHITE,
-                );
-            }
-            if waiting || self.show_diagnostics || !self.can_input() {
-                self.cancel_pointer();
-            } else {
-                self.gesture(ui, f, image);
-            }
+            self.live_stage(ui, view, f, waiting, motion.live);
         } else {
             self.cancel_pointer();
             if self.preview.take().is_some() {
                 self.preview_window = Default::default();
             }
-            self.empty_stage(ui, view, c);
+            self.empty_stage(ui, view, c, motion);
         }
 
-        let gutters = if compact { 12. } else { 19. };
-        let top = Rect::from_min_size(
-            area.min + vec2(gutters, 0.),
-            vec2(area.width() - 2. * gutters, header),
-        );
-        ui.scope_builder(
+        let bar = |name, rect| {
             UiBuilder::new()
-                .max_rect(top)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
-                illustration::brand(&p, rect.center());
-                ui.label(RichText::new("LumaPort").font(heading(17.)));
-                let badge = if paused {
-                    "已暂停"
-                } else if live && waiting {
-                    "待确认"
-                } else if live && !self.can_input() {
-                    "仅预览"
-                } else if live {
-                    "可操控"
-                } else if self.air == "等待投屏" {
-                    "接收已开启"
+                .id_salt(name)
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center))
+        };
+        let header = Rect::from_min_max(area.min, pos2(area.right(), body.top()));
+        let (left, right) = window::insets(ui.ctx());
+        let content = Rect::from_min_max(header.min + vec2(left, 0.), header.max - vec2(right, 0.));
+        let actions = ui
+            .scope_builder(bar("header", content), |ui| self.stage_header(ui, live))
+            .inner;
+        let writing = matches!(self.task, Some(Task::Flash | Task::Configure));
+        if window::titlebar(ui, header, actions, writing) {
+            self.toast("正在写入控制板，请等待完成后再关闭");
+        }
+        let footer = Rect::from_min_max(
+            pos2(area.left() + 20., body.bottom()),
+            area.max - vec2(16., 0.),
+        );
+        ui.scope_builder(bar("footer", footer), |ui| self.receiver_footer(ui, live));
+    }
+
+    fn live_stage(
+        &mut self,
+        ui: &mut Ui,
+        view: Rect,
+        f: &crate::video::Frame,
+        waiting: bool,
+        mut entrance: f32,
+    ) {
+        let dims = f.rgb.dimensions();
+        if self.seq != f.seq {
+            let img = preview_image(dims.0, dims.1, f.rgb.as_raw());
+            if let Some(t) = &mut self.preview {
+                if t.size() == img.size {
+                    t.set_partial([0, 0], img, TextureOptions::LINEAR);
                 } else {
-                    &self.air
-                };
-                let space = ui.available_width();
-                if space > 315. || paused {
-                    ui.add_space(4.);
-                    dot(
-                        ui,
-                        if paused || live && waiting {
-                            Color32::from_rgb(234, 156, 46)
-                        } else if live || self.stop.is_some() {
-                            c.online
-                        } else {
-                            c.secondary
-                        },
-                    );
-                    ui.colored_label(c.secondary, badge);
+                    t.set(img, TextureOptions::LINEAR);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let help = if self.focus {
-                        "显示侧栏"
-                    } else {
-                        "隐藏侧栏，放大画面"
-                    };
-                    if icon_button(ui, Icon::Panel, help).clicked() {
-                        self.focus = !self.focus;
-                    }
-                    if pause_button(ui, paused, c).clicked() {
-                        self.pause(!paused);
-                    }
-                    if live
-                        && self.can_input()
-                        && self.task.is_none_or(|label| label == Task::Gesture)
-                    {
-                        ui.add_enabled_ui(self.task.is_none(), |ui| {
-                            if icon_button(ui, Icon::Home, "回到 iPhone 主屏幕").clicked() {
-                                self.action("home_screen", json!({}));
-                            }
-                        });
-                    }
-                });
-            },
+            } else {
+                self.preview = Some(ui.ctx().load_texture("mirror", img, TextureOptions::LINEAR));
+            }
+            self.seq = f.seq;
+            self.preview_window.register(f);
+        }
+        let short = view.height() < 450.;
+        let pad = if short { 8. } else { 18. };
+        let height = if short { 34. } else { 40. };
+        let bezel = if short { 4. } else { 7. };
+        let mut space = view.shrink(pad);
+        space.max.y -= height + pad;
+        space = space.shrink(bezel);
+        let original = vec2(dims.0 as f32, dims.1 as f32);
+        let scale = (space.width() / original.x).min(space.height() / original.y);
+        let target = Rect::from_center_size(space.center(), original * scale);
+        // The input surface must be stable before a press. A moving shell
+        // should never keep a gesture from reaching the board.
+        if entrance < 1.
+            && ui.input(|i| {
+                i.pointer
+                    .latest_pos()
+                    .is_some_and(|at| target.expand(16.).contains(at))
+            })
+        {
+            self.motion.settle_preview();
+            entrance = 1.;
+        }
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let raw = Rect::from_center_size(
+            target.center() + vec2(0., 12. * (1. - entrance)),
+            target.size() * (0.98 + 0.02 * entrance),
         );
-        let bottom =
-            Rect::from_min_size(pos2(top.left(), view.bottom()), vec2(top.width(), footer));
+        let image = Rect::from_min_max(
+            pos2(snap(raw.min.x), snap(raw.min.y)),
+            pos2(snap(raw.max.x), snap(raw.max.y)),
+        );
+        let mut p = ui.painter_at(view);
+        p.set_opacity(entrance);
+        let shell = image.expand(bezel);
+        // Round only the hardware bezel. Every source pixel, including
+        // square corners from an older phone or a landscape stream, remains visible.
+        let radius = (bezel * 3.35).round() as u8;
+        for (offset, blur, shrink, alpha) in [([24, 30], 50, 18u8, 99), ([4, 6], 12, 4, 72)] {
+            let shadow = Shadow {
+                offset,
+                blur,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(20, 20, 30, alpha),
+            };
+            let inset = shrink.min(radius - 1);
+            p.add(shadow.as_shape(shell.shrink(f32::from(inset)), radius - inset));
+        }
+        p.rect(
+            shell,
+            radius,
+            Color32::from_rgb(16, 17, 21),
+            Stroke::new(1_f32, Color32::from_gray(59)),
+            StrokeKind::Inside,
+        );
+        if let Some(tex) = &self.preview {
+            p.image(
+                tex.id(),
+                image,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        }
+        let shade = self
+            .motion
+            .overlay(ui.ctx(), self.hub.control.paused() && !waiting);
+        if shade > 0. {
+            let mut p = p.clone();
+            p.set_opacity(shade * entrance);
+            p.rect_filled(image, 0, Color32::from_black_alpha(114));
+            for x in [-3., 3.] {
+                p.rect_filled(
+                    Rect::from_center_size(image.center() + vec2(x, -12.), vec2(2., 12.)),
+                    1,
+                    Color32::WHITE,
+                );
+            }
+            p.text(
+                image.center() + vec2(0., 11.),
+                Align2::CENTER_CENTER,
+                "操控已暂停",
+                FontId::proportional(13.),
+                Color32::WHITE,
+            );
+        }
+        if waiting || self.show_diagnostics || !self.can_input() {
+            self.cancel_pointer();
+        } else {
+            self.gesture(ui, f, image);
+        }
+        let center = pos2(view.center().x, view.bottom() - pad - height * 0.5);
+        let row_width = (view.width() - 24.).min(if waiting { 290. } else { 414. });
+        let rect = Rect::from_center_size(center, vec2(row_width, height));
         ui.scope_builder(
             UiBuilder::new()
-                .id_salt(("receiver", frame.as_ref().map(|f| f.epoch)))
-                .max_rect(bottom)
+                .id_salt(("live", f.epoch, waiting))
+                .max_rect(rect)
                 .layout(Layout::left_to_right(Align::Center)),
-            |ui| self.stage_footer(ui, frame.as_deref(), waiting, c),
+            |ui| self.live_controls(ui, f, waiting),
         );
     }
 
-    fn stage_footer(
-        &mut self,
-        ui: &mut Ui,
-        frame: Option<&crate::video::Frame>,
-        waiting: bool,
-        c: Palette,
-    ) {
-        let live = frame.is_some();
-        if let Some(f) = frame.filter(|_| waiting) {
-            let confirm =
-                Button::new(RichText::new("确认本次投屏").color(Color32::WHITE)).fill(TEAL);
-            if ui
-                .add(confirm)
+    fn live_controls(&mut self, ui: &mut Ui, f: &crate::video::Frame, waiting: bool) {
+        let c = colors(ui);
+        if waiting {
+            if prominent(ui, "确认本次投屏", vec2(116., 32.))
                 .on_hover_text("请先核对画面，确认后才允许 MCP 读取和操控")
                 .clicked()
                 && self.hub.video.confirm(f.epoch)
             {
                 self.air = "正在投屏".into();
             }
-            ui.colored_label(c.secondary, "允许 MCP 截图和操控");
-        } else if let Some(f) = frame {
-            let idle = f.at.elapsed().as_secs() > 1;
-            let color = match f.health {
-                crate::video::NetworkHealth::Good => c.online,
-                crate::video::NetworkHealth::Fair => Color32::from_rgb(245, 176, 45),
-                crate::video::NetworkHealth::Poor => c.error,
-            };
-            dot(ui, if idle { c.secondary } else { color });
-            let rate = if idle {
-                "画面静止".to_owned()
-            } else if f.fps < 0.1 {
-                "采样中".to_owned()
-            } else {
-                format!("{:.0} fps", f.fps)
-            };
-            let stats = if ui.available_width() > 540. {
-                format!(
-                    "{} × {}    ·    {}    ·    解码 {:.1} ms",
-                    f.rgb.width(),
-                    f.rgb.height(),
-                    rate,
-                    f.decode.as_secs_f64() * 1000.
-                )
-            } else {
-                format!("{} × {}   ·   {}", f.rgb.width(), f.rgb.height(), rate)
-            };
-            ui.colored_label(c.secondary,stats).on_hover_text(format!(
-                    "{}，{:.1} Mbps\n上一秒最大帧间隔 {} ms，当前帧已到达 {} ms\n解码耗时仅包括本机处理。静止画面可能暂停送帧。",
-                    f.health.label(),if idle {0.} else {f.bitrate_mbps}, f.max_gap_ms,f.at.elapsed().as_millis()));
-        } else if self.stop.is_some() {
-            if !self.compatibility {
-                symbol(ui, Icon::Shield, c.accent);
-                ui.colored_label(c.secondary, "配对码保护");
-            } else {
-                ui.colored_label(c.secondary, "需本机确认");
-            }
+            note(ui, "允许 MCP 截图和操控");
+            return;
         }
+        let paused = self.hub.control.paused();
+        let idle = f.at.elapsed().as_secs() > 1;
+        let color = match f.health {
+            crate::video::NetworkHealth::Good => SIGNAL,
+            crate::video::NetworkHealth::Fair => Color32::from_rgb(228, 155, 35),
+            crate::video::NetworkHealth::Poor => c.error,
+        };
+        let rate = if idle {
+            "画面静止".to_owned()
+        } else if f.fps < 0.1 {
+            "采样中".to_owned()
+        } else {
+            format!("{:.0} fps", f.fps)
+        };
+        let detail = if let Some(model) = &self.detected_model {
+            model.clone()
+        } else {
+            format!("{} × {}", f.rgb.width(), f.rgb.height())
+        };
+        let (bounds, _) = ui.allocate_exact_size(vec2(12., 14.), Sense::hover());
+        let radius = if self.motion.enabled && !idle && !paused && ui.input(|i| i.focused) {
+            let t = ui.input(|i| i.time) as f32 * std::f32::consts::PI;
+            7. - t.cos()
+        } else {
+            6.
+        };
+        let dot = if idle || paused { c.secondary } else { color };
+        ui.painter()
+            .circle_filled(bounds.center(), radius, dot.gamma_multiply(0.14));
+        ui.painter().circle_filled(bounds.center(), 3., dot);
+        let button = if self.device.is_some() || paused {
+            118.
+        } else {
+            144.
+        };
+        let available = (ui.available_width() - button - 12.).max(45.);
+        let decode = format!("解码 {:.1} ms", f.decode.as_secs_f64() * 1000.);
+        // Retain the refresh state at every width. Avoid truncating a number or unit.
+        let choices = [
+            format!("{detail}  {decode}  {rate}"),
+            format!("{decode}  {rate}"),
+            rate,
+        ];
+        let layout = choices
+            .into_iter()
+            .map(|s| ui.painter().layout_no_wrap(s, digits(11.), c.secondary))
+            .find(|g| g.size().x <= available);
+        let (rect, response) = ui.allocate_exact_size(vec2(available, 32.), Sense::hover());
+        if let Some(line) = layout {
+            ui.painter().galley(
+                rect.left_center() - vec2(0., line.size().y * 0.5),
+                line,
+                c.secondary,
+            );
+        }
+        response
+        .on_hover_text(format!(
+            "{detail} · {} × {}，{}，{:.1} Mbps，解码 {:.1} ms\n上一秒最大帧间隔 {} ms，当前帧已到达 {} ms",
+            f.rgb.width(),
+            f.rgb.height(),
+            f.health.label(),
+            if idle { 0. } else { f.bitrate_mbps },
+            f.decode.as_secs_f64() * 1000.,
+            f.max_gap_ms,
+            f.at.elapsed().as_millis()
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            self.receiver_controls(ui, live, c)
+            if self.device.is_some() || paused {
+                if pause_button(ui, paused, c).clicked() {
+                    self.pause(!paused);
+                }
+            } else if action_button(ui, "连接 ESP32 以操控", button, Icon::Board).clicked() {
+                self.open_panel(Some(Page::Desk));
+            }
         });
     }
 
-    fn empty_stage(&mut self, ui: &mut Ui, view: Rect, c: Palette) {
+    fn empty_stage(&mut self, ui: &mut Ui, view: Rect, c: Palette, progress: motion::Progress) {
         let p = ui.painter_at(view);
-        let center = view.center() - vec2(0., 10.);
         let running = self.stop.is_some();
-        let closing = self.stopping;
         let pairing = running && !self.compatibility && self.pin_visible;
-        illustration::pairing(ui, center - vec2(0., 84.), running);
-        let title = if closing {
+        // Scale the illustration down first. Keep labels and click targets at native size.
+        let short = view.height() < 450.;
+        let scale = ((view.height() - 212.) / 378.).clamp(0.44, 1.);
+        let center = view.center() - vec2(0., if short { 20. } else { 18. });
+        let title_y = center.y + if short { 66. } else { 58. } * scale;
+        let cx = center.x;
+        self.artwork.pairing(
+            &p,
+            center - vec2(0., if short { 96. } else { 104. } * scale),
+            scale,
+            running,
+            pairing,
+            progress,
+        );
+        let title = if self.stopping {
             "正在停止接收"
         } else if !running {
             "接收已关闭"
@@ -316,132 +386,114 @@ impl Desktop {
         } else {
             "连接你的 iPhone"
         };
-        p.text(
-            center + vec2(0., 18.),
-            Align2::CENTER_CENTER,
+        let title = spaced(
+            &p,
             title,
-            heading(25.),
+            FontId::new(26., FontFamily::Name("title".into())),
+            1.04,
             c.text,
         );
-        let label = |offset: f32, text: &str| {
-            p.text(
-                center + vec2(0., offset),
-                Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(14.),
-                c.secondary,
-            );
-        };
-        if running {
-            if pairing {
-                for (i, ch) in self.prefs.pin.chars().enumerate() {
-                    let rect = Rect::from_center_size(
-                        center + vec2((i as f32 - 1.5) * 50., 77.),
-                        vec2(42., 50.),
-                    );
-                    p.rect(
-                        rect,
-                        8,
-                        c.panel,
-                        Stroke::new(1_f32, c.line),
-                        StrokeKind::Inside,
-                    );
-                    p.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        ch,
-                        heading(27.),
-                        c.accent,
-                    );
-                }
-            } else {
-                label(58., "让 iPhone 和电脑接入同一网络");
-                let name = if self.compatibility {
-                    "LumaPort Link"
-                } else {
-                    "LumaPort"
-                };
-                label(82., &format!("在控制中心打开「屏幕镜像」，选择 {name}"));
-            }
-            if self.compatibility {
-                label(132., "兼容模式免配对码，请仅在可信网络中使用");
-            } else {
-                let rect = Rect::from_center_size(center + vec2(0., 139.), vec2(142., 36.));
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(rect)
-                        .layout(Layout::centered_and_justified(Direction::LeftToRight)),
-                    |ui| {
-                        let text = if pairing {
-                            "隐藏配对码"
-                        } else {
-                            "显示配对码"
-                        };
-                        let id = Id::new("pair-code");
-                        let btn = Button::new((
-                            Atom::custom(id, vec2(17., 17.)),
-                            RichText::new(text).color(c.accent).font(heading(14.)),
-                        ))
-                        .fill(c.panel)
-                        .stroke(Stroke::new(1_f32, c.line))
-                        .corner_radius(8)
-                        .min_size(rect.size())
-                        .atom_ui(ui);
-                        if let Some(icon) = btn.rect(id) {
-                            Icon::Key.paint(ui.painter(), icon.center(), 17., c.accent);
-                        }
-                        if btn
-                            .response
-                            .on_hover_text("仅在手机提示输入配对码时使用")
-                            .clicked()
-                        {
-                            self.pin_visible = !pairing;
-                        }
-                    },
+        p.galley(pos2(cx, title_y) - title.size() * 0.5, title, c.text);
+        let action = pos2(cx, title_y + if short { 104. } else { 145. });
+        if !running {
+            if !self.stopping {
+                p.text(
+                    pos2(cx, title_y + 44.),
+                    Align2::CENTER_CENTER,
+                    "开启后，局域网中的 iPhone 可发现 LumaPort",
+                    FontId::proportional(14.),
+                    c.secondary,
                 );
+                if centered_action(ui, pos2(cx, title_y + 106.), "开启接收").clicked() {
+                    self.start_air(ui.ctx());
+                }
             }
-        } else if !closing {
-            label(60., "开启后，局域网中的 iPhone 可发现 LumaPort");
-            let rect = Rect::from_center_size(center + vec2(0., 113.), vec2(124., 36.));
-            if ui
-                .place(
-                    rect,
-                    Button::new(RichText::new("开启接收").color(Color32::WHITE))
-                        .fill(TEAL)
-                        .min_size(rect.size()),
-                )
-                .clicked()
-            {
-                self.start_air(ui.ctx());
-            }
-        }
-    }
-
-    fn receiver_controls(&mut self, ui: &mut Ui, live: bool, c: Palette) {
-        if self.stop.is_none() {
             return;
         }
-        let stop = tool(ui, "停止接收", c.text)
-            .on_hover_text("断开投屏并停止在局域网中广播")
-            .clicked();
-        let switch = if live {
-            false
+
+        let name = if self.compatibility {
+            "LumaPort Link"
         } else {
-            let (r, _) = ui.allocate_exact_size(vec2(1., 14.), Sense::hover());
-            ui.painter()
-                .vline(r.center().x, r.y_range(), Stroke::new(1_f32, c.line));
-            let (action, help) = if self.compatibility {
-                ("切回配对码", "恢复配对码验证")
-            } else {
-                (
-                    "兼容投屏",
-                    "适用于手机未弹出配对提示的情况。仅限可信网络，免配对码，需逐次确认。",
-                )
-            };
-            tool(ui, action, c.text).on_hover_text(help).clicked()
+            "LumaPort"
         };
-        if stop || switch {
-            self.stop_air(switch);
+        let mirror = format!("打开屏幕镜像，选择 {name}");
+        let steps = ["让 iPhone 和这台电脑连接同一网络", &mirror];
+        let lines =
+            steps.map(|text| spaced(&p, text, FontId::proportional(14.), 0.42, c.secondary));
+        let width = lines[0].size().x.max(lines[1].size().x);
+        let left = cx - (width + 28.) * 0.5;
+        for (i, line) in lines.into_iter().enumerate() {
+            let y = title_y
+                + if short {
+                    34. + i as f32 * 24.
+                } else {
+                    45. + i as f32 * 32.
+                };
+            p.text(
+                pos2(left, y),
+                Align2::LEFT_CENTER,
+                if i == 0 { "01" } else { "02" },
+                digits(12.),
+                c.secondary.lerp_to_gamma(c.canvas, 0.4),
+            );
+            p.galley(pos2(left + 28., y - line.size().y * 0.5), line, c.secondary);
+        }
+        if self.compatibility {
+            p.text(
+                action,
+                Align2::CENTER_CENTER,
+                "兼容模式免配对码，请仅在可信网络中使用",
+                FontId::proportional(13.),
+                c.secondary,
+            );
+        } else if pairing {
+            // The receiver requires four digits. Showing the code does not change its lifetime.
+            for (i, ch) in self.prefs.pin.chars().enumerate() {
+                let digit = Rect::from_center_size(
+                    action + vec2((i as f32 - 1.5) * 46., 6. * (1. - progress.digits[i])),
+                    vec2(40., 48.),
+                );
+                let mut p = p.clone();
+                p.set_opacity(progress.digits[i]);
+                p.rect(
+                    digit,
+                    10,
+                    c.panel,
+                    Stroke::new(1_f32, c.line),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    digit.center(),
+                    Align2::CENTER_CENTER,
+                    ch,
+                    digits(22.),
+                    c.text,
+                );
+            }
+            let hide = Rect::from_center_size(action + vec2(126., 0.), vec2(68., 36.));
+            if ui
+                .place(hide, Button::new("隐藏").frame_when_inactive(false))
+                .on_hover_text("隐藏配对码")
+                .clicked()
+            {
+                self.pin_visible = false;
+            }
+        } else if centered_action(ui, action, "显示配对码")
+            .on_hover_text("仅在手机提示输入配对码时使用")
+            .clicked()
+        {
+            self.pin_visible = true;
         }
     }
+}
+
+fn centered_action(ui: &mut Ui, center: Pos2, label: &str) -> Response {
+    let rect = Rect::from_center_size(center, vec2(140., 48.));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| prominent(ui, label, rect.size()),
+    )
+    .inner
 }

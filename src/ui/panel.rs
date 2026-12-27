@@ -2,88 +2,85 @@ use super::*;
 use crate::receiver::QualityMode;
 
 impl Desktop {
-    pub(super) fn inspector(&mut self, ui: &mut Ui) {
+    pub(super) fn open_panel(&mut self, page: Option<Page>) {
+        if self.panel == page {
+            return;
+        }
+        if matches!(self.task, Some(Task::Flash | Task::Configure)) {
+            self.toast("正在写入控制板，请等待完成");
+            return;
+        }
+        self.cancel_pointer();
+        self.board.confirm = false;
+        self.panel = page;
+        self.ctx.request_repaint();
+    }
+
+    pub(super) fn inspector(&mut self, ui: &mut Ui, current: Page) {
         let c = colors(ui);
         let width = ui.available_width();
-        let (tabs, group) = ui.allocate_exact_size(vec2(width, 41.), Sense::hover());
-        ui.painter()
-            .hline(tabs.x_range(), tabs.bottom(), Stroke::new(1_f32, c.line));
-        for (i, (page, icon, title)) in [
-            (Page::Desk, Icon::Mirror, "操控"),
-            (Page::Board, Icon::Board, "设备"),
-            (Page::Mcp, Icon::Terminal, "MCP"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let r = Rect::from_min_size(
-                tabs.min + vec2(width * i as f32 / 3., 0.),
-                vec2(width / 3., tabs.height()),
-            );
-            let selected = page == self.page;
-            let response = ui
-                .interact(r, group.id.with(page), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            response.widget_info(|| {
-                WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title)
-            });
-            if response.hovered() {
-                ui.painter()
-                    .rect_filled(r.shrink2(vec2(2., 4.)), 6, c.control);
+        ui.horizontal(|ui| {
+            if let Some(next) = segments(
+                ui,
+                width - 40.,
+                current,
+                &[
+                    (Page::Desk, "操控"),
+                    (Page::Settings, "设置"),
+                    (Page::Mcp, "MCP"),
+                ],
+            ) {
+                self.open_panel(Some(next));
             }
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    r.shrink(2.),
-                    6,
-                    Stroke::new(1.5_f32, c.accent),
-                    StrokeKind::Inside,
-                );
+            if icon_button(ui, Icon::Panel, "收起侧栏").clicked() {
+                self.open_panel(None);
             }
-            let color = if selected { c.accent } else { c.secondary };
-            icon.paint(ui.painter(), r.center() - vec2(19., 3.), 18., color);
-            ui.painter().text(
-                r.center() + vec2(10., -3.),
-                Align2::CENTER_CENTER,
-                title,
-                heading(14.),
-                color,
-            );
-            if selected {
-                ui.painter().rect_filled(
-                    Rect::from_center_size(r.center_bottom(), vec2(r.width() - 20., 2.5)),
-                    2,
-                    c.accent,
-                );
-            }
-            if response.clicked() {
-                self.page = page;
-                self.board.confirm = false;
-            }
-        }
-        ui.add_space(9.);
+        });
+        ui.add_space(4.);
+        let compact = ui.ctx().content_rect().height() < 520.;
         let footer = Rect::from_min_size(
             pos2(ui.max_rect().left(), ui.max_rect().bottom() - 31.),
             vec2(width, 31.),
         );
-        let area = Rect::from_min_max(ui.cursor().min, pos2(footer.right(), footer.top() - 9.));
+        let area = Rect::from_min_max(
+            ui.cursor().min,
+            pos2(
+                footer.right(),
+                if compact {
+                    ui.max_rect().bottom()
+                } else {
+                    footer.top() - 9.
+                },
+            ),
+        );
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.set_clip_rect(area.expand2(vec2(2., 2.)).intersect(ui.clip_rect()));
             if area.height() < 550. {
                 ui.spacing_mut().item_spacing.y = 6.;
+                ui.spacing_mut().scroll.floating = false;
+                ui.spacing_mut().scroll.bar_width = 4.;
             }
             ScrollArea::vertical()
-                .id_salt(self.page)
+                .id_salt(current)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
-                    match self.page {
-                        Page::Desk => self.desk(ui, area.height() < 555.),
-                        Page::Board => self.board_page(ui),
+                    match current {
+                        Page::Desk => self.desk(ui),
+                        Page::Settings => self.settings_page(ui),
                         Page::Mcp => self.mcp_page(ui),
                     }
                     ui.add_space(3.);
                 });
         });
+        if compact {
+            return;
+        }
+        let task = self.visible_task();
+        let latest = self.hub.activity.latest().filter(|_| current != Page::Mcp);
+        if task.is_none() && latest.is_none() && self.device.is_none() {
+            return;
+        }
         ui.painter()
             .hline(footer.x_range(), footer.top(), Stroke::new(1_f32, c.line));
         ui.scope_builder(
@@ -91,12 +88,10 @@ impl Desktop {
                 .max_rect(footer.translate(vec2(0., 6.)))
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                if let Some(task) = self.task.filter(|t| {
-                    *t != Task::CheckRoute && self.task_start.elapsed() >= Duration::from_millis(95)
-                }) {
+                if let Some(task) = task {
                     ui.add(Spinner::new().size(14.).color(c.accent));
                     note(ui, task.label());
-                } else if let Some(item) = self.hub.activity.latest() {
+                } else if let Some(item) = latest {
                     dot(ui, if item.ok { c.online } else { c.error });
                     let operation = match item.name {
                         "pointer" => "手势",
@@ -126,19 +121,9 @@ impl Desktop {
                         .truncate(),
                     )
                     .on_hover_text("从本机开始处理到操作返回。手势包含鼠标按住的时间。");
-                } else {
-                    let online = matches!(self.server, Some(Ok(_)));
-                    dot(ui, if online { c.online } else { c.secondary });
-                    note(
-                        ui,
-                        if online {
-                            "本机 MCP 在线"
-                        } else if self.server.is_none() {
-                            "MCP 启动中"
-                        } else {
-                            "MCP 未启动"
-                        },
-                    );
+                }
+                if self.device.is_none() {
+                    return;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.hub.control.paused() {
@@ -187,7 +172,7 @@ impl Desktop {
             }
         });
         if self.bootloader() {
-            note(ui, "控制板处于下载模式，请在「设备」中刷写固件。");
+            note(ui, "控制板处于下载模式，请在「设置」中刷写固件。");
         }
     }
 
@@ -202,156 +187,67 @@ impl Desktop {
         !self.board.port.is_empty() && !self.bootloader()
     }
 
-    fn desk(&mut self, ui: &mut Ui, compact: bool) {
+    fn desk(&mut self, ui: &mut Ui) {
         let idle = self.task.is_none();
-        let connected = self.device.is_some();
-        let live = self.hub.video.latest().is_ok();
-        let ready = self.can_input();
-        let calibrated = self
-            .device
-            .as_ref()
-            .is_some_and(|d| d["calibrated"] == true);
         let route = self.device.as_ref().and_then(|data| data["route"].as_str());
-        let status = match route {
-            Some("ble") => "蓝牙 HID",
-            Some("usb") => "USB HID",
-            Some(_) => "等待手机配对",
-            None if self.task == Some(Task::Connect) => "连接中",
-            None => "未连接",
-        };
-        section(
-            ui,
-            Icon::Board,
-            "ESP32 控制板",
-            status,
-            matches!(route, Some("ble" | "usb")),
-        );
-        ui.add_enabled_ui(idle, |ui| {
-            if let Some(data) = &self.device {
-                let endpoint = data["endpoint"].as_str().unwrap_or("ESP32");
-                ui.add(Label::new(endpoint).truncate())
-                    .on_hover_text(endpoint);
-                if data["route"] == "none" {
-                    note(ui, "请在 iPhone 蓝牙设置中配对，再检查连接。");
-                }
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 8.) * 0.5;
-                    if ui
-                        .add(Button::new("检查连接").min_size(vec2(width, 30.)))
-                        .clicked()
-                    {
-                        self.action("status", json!({}));
-                    }
-                    if ui
-                        .add(Button::new("断开").min_size(vec2(width, 30.)))
-                        .clicked()
-                    {
-                        self.disconnect();
-                    }
-                });
+        if let Some(route @ ("ble" | "usb")) = route {
+            let status = if route == "ble" {
+                "蓝牙 HID"
             } else {
-                if let Some(wifi) = segments(
-                    ui,
-                    ui.available_width(),
-                    self.wifi,
-                    &[(false, "USB 串口"), (true, "Wi-Fi")],
-                ) {
-                    self.wifi = wifi;
-                }
-                let valid = if self.wifi {
-                    field(ui, &mut self.board.address, "主机名或 IP 地址和端口", false);
-                    field(ui, &mut self.board.key, "控制密钥", true);
-                    !self.board.address.trim().is_empty() && !self.board.key.is_empty()
-                } else {
-                    self.ports(ui);
-                    self.serial_ready()
-                };
+                "USB HID"
+            };
+            self.connected_desk(ui, status);
+            return;
+        }
+        let status = if self.device.is_some() {
+            "等待手机配对"
+        } else if self.task == Some(Task::Connect) {
+            "连接中"
+        } else {
+            "未连接"
+        };
+        section(ui, Icon::Board, "ESP32 控制板", status, false);
+        if self.device.is_some() {
+            note(ui, "请在 iPhone 蓝牙设置中配对，再检查连接。");
+            self.board_details(ui);
+            return;
+        }
+        ui.add_enabled_ui(idle, |ui| {
+            if let Some(wifi) = segments(
+                ui,
+                ui.available_width(),
+                self.wifi,
+                &[(false, "USB 串口"), (true, "Wi-Fi")],
+            ) {
+                self.wifi = wifi;
+            }
+            let valid = if self.wifi {
+                field(ui, &mut self.board.address, "主机名或 IP 地址和端口", false);
+                field(ui, &mut self.board.key, "控制密钥", true);
+                !self.board.address.trim().is_empty() && !self.board.key.is_empty()
+            } else {
+                self.ports(ui);
+                self.serial_ready()
+            };
+            if valid || self.wifi || !self.board.ports.is_empty() {
                 ui.add_enabled_ui(valid, |ui| {
                     if primary(ui, "连接控制板").clicked() {
                         self.connect();
                     }
                 });
-                if self.wifi && !valid {
-                    note(ui, "首次使用，请在「设备」中通过 USB 配置 Wi-Fi。");
-                } else if !self.wifi && self.board.ports.is_empty() {
-                    note(ui, "用 USB 数据线接入控制板，插入后自动检测。");
-                }
+            }
+            if self.wifi && !valid {
+                note(ui, "首次使用，请在「设置」中通过 USB 配置 Wi-Fi。");
+            } else if !self.wifi && self.board.ports.is_empty() {
+                note(ui, "用 USB 数据线接入控制板，插入后自动检测。");
             }
         });
-        rule(ui);
-        let state = if self.hub.control.paused() {
-            "已暂停"
-        } else if !self.hub.video.input_allowed() {
-            "待确认"
-        } else if calibrated {
-            "已校准"
-        } else if !live {
-            "等待投屏"
-        } else if !connected {
-            "等待控制板"
-        } else {
-            "待校准"
-        };
-        section(ui, Icon::Pointer, "指针与键盘", state, calibrated && ready);
-        let fast = self.fast();
-        ui.add_enabled_ui(idle && ready && live, |ui| {
-            if let Some(next) = segments(
-                ui,
-                ui.available_width(),
-                fast,
-                &[(false, "视觉校正"), (true, "快速估算")],
-            ) {
-                self.choose_mode(next);
-            }
-        });
-        if let Some(warning) = &self.auto_cal_note {
-            ui.colored_label(colors(ui).error, warning);
-        } else if fast {
-            ui.colored_label(
-                colors(ui).accent,
-                "仅对本窗口生效。可能出现偏移，精确点击请用视觉校正。",
-            );
-        } else if !self.hub.video.input_allowed() {
-            note(ui, "核对手机画面，在预览下方确认本次投屏。");
-        } else if self.hub.control.paused() {
-            note(ui, "操控已暂停。可在预览右上角恢复。");
-        } else if !ready || !live || !calibrated {
-            note(ui, "在 iPhone 开启辅助触控，指针颜色设为红色。");
-        } else {
-            note(ui, "在画面上点击、长按、拖动或用滚轮滑动。");
-        }
-        // In short windows reserve room for quality and device size. Show the
-        // inactive keyboard row as soon as a board is attached.
-        if connected || !compact {
-            ui.add_enabled_ui(idle && ready, |ui| {
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 8.) * 0.5;
-                    if action_button(ui, "回主屏幕", w, Icon::Home).clicked() {
-                        self.action("home_screen", json!({}));
-                    }
-                    ui.add_enabled_ui(live || !ready, |ui| {
-                        if action_button(
-                            ui,
-                            if calibrated {
-                                "重新校准"
-                            } else {
-                                "校准指针"
-                            },
-                            w,
-                            Icon::Focus,
-                        )
-                        .on_hover_text("竖屏显示红色指针，校准期间请勿移动手机指针")
-                        .clicked()
-                        {
-                            self.choose_mode(false);
-                            self.action("calibrate", json!({}));
-                        }
-                    });
-                });
-            });
-            self.text_input(ui, ready);
-        }
-        rule(ui);
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui) {
+        let idle = self.task.is_none();
+        let live = self.hub.video.latest().is_ok();
+        let ready = self.can_input();
         let mode = self.display.mode();
         let (w, _, fps) = self.display.tier().spec();
         let detail = if live {
@@ -394,18 +290,13 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.add_enabled_ui(idle, |ui| self.sizing(ui, ready));
             });
+        rule(ui);
+        self.board_page(ui);
     }
 
-    fn text_input(&mut self, ui: &mut Ui, ready: bool) {
+    pub(super) fn text_input(&mut self, ui: &mut Ui, ready: bool) {
         let mut supported = true;
         ui.horizontal(|ui| {
-            if self.device.is_some() {
-                ui.add_enabled_ui(ready, |ui| {
-                    if icon_button(ui, Icon::Keyboard, "显示或隐藏常用按键").clicked() {
-                        self.shortcut_keys = !self.shortcut_keys;
-                    }
-                });
-            }
             let edit = TextEdit::singleline(&mut self.typing)
                 .hint_text("输入英文、数字或符号")
                 .margin(Margin::symmetric(9, 8))
@@ -584,55 +475,61 @@ impl Desktop {
                     ),
                 );
             }
-            rule(ui);
-            ui.heading("Wi-Fi 配置");
-            field(ui, &mut self.board.ssid, "2.4 GHz 网络名称", false);
-            field(ui, &mut self.board.password, "Wi-Fi 密码", true);
-            ui.add_enabled_ui(self.serial_ready() && !self.board.ssid.is_empty(), |ui| {
-                if primary(ui, "写入 Wi-Fi 配置")
-                    .on_hover_text("密码仅通过 USB 发送至控制板，控制密钥保存在本机。")
-                    .clicked()
-                {
-                    self.maintenance("wifi");
+            ui.add_space(4.);
+            CollapsingHeader::new("Wi-Fi 配置").show(ui, |ui| {
+                field(ui, &mut self.board.ssid, "2.4 GHz 网络名称", false);
+                field(ui, &mut self.board.password, "Wi-Fi 密码", true);
+                ui.add_enabled_ui(self.serial_ready() && !self.board.ssid.is_empty(), |ui| {
+                    if primary(ui, "写入 Wi-Fi 配置")
+                        .on_hover_text("密码仅通过 USB 发送至控制板，控制密钥保存在本机。")
+                        .clicked()
+                    {
+                        self.maintenance("wifi");
+                    }
+                });
+                if !self.prefs.board_key.is_empty() && ui.button("复制控制密钥").clicked() {
+                    ui.ctx().copy_text(self.prefs.board_key.clone());
+                    self.toast("已复制控制密钥");
                 }
             });
-            if !self.prefs.board_key.is_empty() && ui.button("复制控制密钥").clicked() {
-                ui.ctx().copy_text(self.prefs.board_key.clone());
-                self.toast("已复制控制密钥");
-            }
-            rule(ui);
-            ui.heading("固件更新");
-            note(
-                ui,
-                format!(
-                    "Tapveo v{}   ·   Seeed XIAO ESP32-S3",
-                    board::FIRMWARE_VERSION
-                ),
-            );
-            ui.add_enabled_ui(!self.board.port.is_empty(), |ui| {
-                if self.board.confirm {
-                    ui.colored_label(
-                        c.error,
-                        "将改写启动程序、分区表和系统。请先备份，更新中勿拔线或退出。",
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            self.board.confirm = false;
-                        }
-                        if ui
-                            .add(
-                                Button::new(RichText::new("确认型号并刷写").color(Color32::WHITE))
+            let flash = CollapsingHeader::new("固件更新").show(ui, |ui| {
+                note(
+                    ui,
+                    format!(
+                        "Tapveo v{}   ·   Seeed XIAO ESP32-S3",
+                        board::FIRMWARE_VERSION
+                    ),
+                );
+                ui.add_enabled_ui(!self.board.port.is_empty(), |ui| {
+                    if self.board.confirm {
+                        ui.colored_label(
+                            c.error,
+                            "将改写启动程序、分区表和系统。请先备份，更新中勿拔线或退出。",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("取消").clicked() {
+                                self.board.confirm = false;
+                            }
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("确认型号并刷写").color(Color32::WHITE),
+                                    )
                                     .fill(RED),
-                            )
-                            .clicked()
-                        {
-                            self.maintenance("flash");
-                        }
-                    });
-                } else if ui.button("刷写内置固件").clicked() {
-                    self.board.confirm = true;
-                }
+                                )
+                                .clicked()
+                            {
+                                self.maintenance("flash");
+                            }
+                        });
+                    } else if ui.button("刷写内置固件").clicked() {
+                        self.board.confirm = true;
+                    }
+                });
             });
+            if flash.body_returned.is_none() {
+                self.board.confirm = false;
+            }
         });
         if let Some(p) = &self.board.progress {
             ui.add(ProgressBar::new(p.load(Ordering::Relaxed) as f32 / 100.).show_percentage());
@@ -687,7 +584,7 @@ impl Desktop {
 
     fn mcp_page(&mut self, ui: &mut Ui) {
         self.endpoint(ui);
-        note(ui, "仅监听本机。Streamable HTTP 地址含访问密钥，请勿分享。");
+        note(ui, "地址含访问密钥，仅供本机使用。");
         ui.add_enabled_ui(matches!(self.server, Some(Ok(_))), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
@@ -719,21 +616,26 @@ impl Desktop {
         ui.heading("点击定位");
         let mut enabled = self.hub.control.mcp_estimates_allowed();
         ui.add_enabled_ui(self.fast_available() || enabled, |ui| {
-            if ui
-                .checkbox(&mut enabled, "允许本次投屏使用快速估算")
-                .changed()
-            {
-                if let Err(e) = self.hub.control.allow_mcp_estimates(enabled) {
-                    self.toast(e.to_string());
+            ui.horizontal(|ui| {
+                let label = "允许本次投屏使用快速估算";
+                let grant = ui.checkbox(&mut enabled, "");
+                grant.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), enabled, label)
+                });
+                ui.label(label);
+                if grant.changed() {
+                    if let Err(e) = self.hub.control.allow_mcp_estimates(enabled) {
+                        self.toast(e.to_string());
+                    }
                 }
-            }
+            });
         });
         note(
             ui,
             if enabled {
                 "客户端需指定 fast=true。快速点击可能偏移，仅用于低风险的大按钮。"
             } else {
-                "默认使用视觉校正。竖屏投屏并校准后可启用快速估算，暂停或重连后自动关闭。"
+                "竖屏校准后可启用。暂停或重连后恢复视觉校正。"
             },
         );
         rule(ui);

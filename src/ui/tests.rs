@@ -127,7 +127,7 @@ impl Preview {
         })?;
         app.device = Some(json!({"route":"ble","calibrated":true}));
         app.hub.video.publish(414, 736, vec![50; 414 * 736 * 3]);
-        app.focus = true;
+        assert!(app.panel.is_none());
         app.manual_size_override = true;
         let mut p = Self { app, rx, worker };
         p.frame(vec![Event::PointerMoved(pos2(420., 385.))], true);
@@ -213,7 +213,7 @@ async fn hold_releases_once_on_escape_focus_loss_exit_or_stream_change() -> Resu
                     modifiers: Modifiers::NONE,
                 }]);
                 assert!(p.app.hub.control.paused());
-                assert!(!p.app.focus);
+                assert!(p.app.panel.is_none());
             }
         }
         p.events(vec![button(pos, false)]);
@@ -388,4 +388,217 @@ fn stop_fences_late_frames_and_events_before_async_shutdown() -> Result<()> {
     assert!(!app.stopping);
     assert!(app.stop.is_none());
     Ok(())
+}
+
+#[test]
+fn collapsed_window_exposes_connect_and_settings_at_all_supported_sizes() {
+    for (width, height) in [
+        (720., 390.),
+        (840., 610.),
+        (960., 690.),
+        (1280., 720.),
+        (1920., 1080.),
+    ] {
+        let mut app = desktop();
+        app.stop = Some(tokio::sync::oneshot::channel().0);
+        app.air = "等待投屏".into();
+        let frame = |app: &mut Desktop, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let _ = app.ctx.clone().run(input, |ctx| app.render(ctx));
+        };
+        let click = |app: &mut Desktop, pos: Pos2| {
+            frame(app, vec![Event::PointerMoved(pos)]);
+            frame(app, vec![button(pos, true)]);
+            frame(app, vec![button(pos, false)]);
+        };
+        let key = |app: &mut Desktop, key: Key, modifiers: Modifiers| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                );
+            }
+        };
+        frame(&mut app, vec![]);
+        assert!(app.panel.is_none());
+        if height == 390. || height == 690. {
+            let y = if height == 390. { 310. } else { 535. };
+            let pin = app.prefs.pin.clone();
+            assert_eq!(pin.len(), 4);
+            click(&mut app, pos2(width * 0.5, y));
+            assert!(app.pin_visible);
+            click(&mut app, pos2(width * 0.5 + 126., y));
+            assert!(!app.pin_visible);
+            assert_eq!(pin, app.prefs.pin);
+        }
+        let shifted = super::window::insets(&app.ctx).1 - 16.;
+        click(&mut app, pos2(width - 155. - shifted, 28.));
+        assert!(app.panel == Some(Page::Desk), "connect at width {width}");
+        click(
+            &mut app,
+            pos2(width - 113., if height < 540. { 74. } else { 82. }),
+        );
+        assert!(app.panel == Some(Page::Mcp), "MCP tab at width {width}");
+        click(
+            &mut app,
+            pos2(width - 32., if height < 540. { 74. } else { 82. }),
+        );
+        assert!(app.panel.is_none(), "collapse at width {width}");
+        key(&mut app, Key::Comma, Modifiers::COMMAND);
+        assert!(app.panel == Some(Page::Settings));
+        key(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(app.panel.is_none());
+        assert!(!app.hub.control.paused());
+        click(&mut app, pos2(width - 54. - shifted, 28.));
+        assert!(
+            app.panel == Some(Page::Settings),
+            "settings at width {width}"
+        );
+    }
+}
+
+#[test]
+fn board_write_progress_stays_visible_and_leaving_settings_disarms_flash() {
+    let mut app = desktop();
+    app.open_panel(Some(Page::Settings));
+    for task in [Task::Flash, Task::Configure] {
+        app.task = Some(task);
+        app.open_panel(None);
+        assert!(app.panel == Some(Page::Settings));
+        app.open_panel(Some(Page::Desk));
+        assert!(app.panel == Some(Page::Settings));
+    }
+    app.task = None;
+    app.board.confirm = true;
+    app.open_panel(None);
+    assert!(app.panel.is_none());
+    assert!(!app.board.confirm);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entrance_never_holds_or_duplicates_the_first_click() -> Result<()> {
+    let mut p = Preview::new()?;
+    let pos = pos2(420., 385.);
+    p.app.motion.enabled = true;
+    p.events(vec![Event::PointerMoved(pos2(14., 240.))]);
+    p.events(vec![
+        Event::PointerMoved(pos),
+        button(pos, true),
+        button(pos, false),
+    ]);
+    p.idle().await;
+    let lines = p.finish()?;
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("click left")).count(),
+        1,
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn clipboard_requires_an_approved_frame_from_the_visible_session() {
+    let mut app = desktop();
+    let context = app.ctx.clone();
+    let copied = |app: &mut Desktop| {
+        context
+            .run(RawInput::default(), |ctx| app.copy_frame(ctx))
+            .platform_output
+            .commands
+            .iter()
+            .any(|v| matches!(v, OutputCommand::CopyImage(_)))
+    };
+    assert!(!copied(&mut app));
+    app.hub.video.reset(true);
+    app.hub.video.publish(18, 32, vec![30; 18 * 32 * 3]);
+    pass(&mut app, vec![]);
+    assert!(!copied(&mut app));
+    assert!(app
+        .hub
+        .video
+        .confirm(app.hub.video.preview().0.unwrap().epoch));
+    assert!(copied(&mut app));
+    app.hub.video.reset(false);
+    app.hub.video.publish(18, 32, vec![41; 18 * 32 * 3]);
+    assert!(!copied(&mut app));
+    pass(&mut app, vec![]);
+    assert!(copied(&mut app));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn title_bar_drags_and_double_clicks_do_not_open_controls() {
+    let mut app = desktop();
+    let context = app.ctx.clone();
+    let mut run = |events| {
+        let frame = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 690.))),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        context.run(frame, |ctx| app.render(ctx)).viewport_output[&ViewportId::ROOT]
+            .commands
+            .clone()
+    };
+    let p = pos2(300., 24.);
+    run(vec![]);
+    run(vec![
+        Event::PointerMoved(p),
+        button(p, true),
+        button(p, false),
+    ]);
+    let cmds = run(vec![button(p, true), button(p, false)]);
+    assert!(
+        cmds.iter()
+            .any(|cmd| matches!(cmd, ViewportCommand::Maximized(true))),
+        "{cmds:?}"
+    );
+    run(vec![button(p, true)]);
+    let cmds = run(vec![Event::PointerMoved(pos2(345., 25.))]);
+    assert!(
+        cmds.iter()
+            .any(|cmd| matches!(cmd, ViewportCommand::StartDrag)),
+        "{cmds:?}"
+    );
+    assert!(app.panel.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn window_close_button_honors_board_write_protection() {
+    let mut app = desktop();
+    let ctx = app.ctx.clone();
+    let p = pos2(936., 23.);
+    let click = |app: &mut Desktop, events| {
+        let frame = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 690.))),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        ctx.run(frame, |ctx| app.render(ctx)).viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, ViewportCommand::Close))
+    };
+    click(&mut app, vec![Event::PointerMoved(p)]);
+    for task in [Some(Task::Flash), Some(Task::Configure), None] {
+        app.task = task;
+        assert_eq!(
+            click(&mut app, vec![button(p, true), button(p, false)]),
+            task.is_none()
+        );
+    }
 }
