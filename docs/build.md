@@ -12,7 +12,7 @@
 | Intel Mac | `macOS-Intel-x86_64.zip` |
 | Windows x64 | `Windows-x64.zip` |
 
-手动构建候选版时选择要验证的分支，取消勾选「Publish artifacts to a GitHub Release」。Windows 作业解压自己的构建产物，启动程序，核对接收服务与 18 个 MCP 工具，最后正常关闭应用。测试关闭了局域网广播，实机发现和控制另按[验收步骤](production.md)检查。
+手动构建候选版时选择要验证的分支，取消勾选「Publish artifacts to a GitHub Release」。两个作业都用双客户端回放 600 帧合成视频。Windows 作业还解压自己的构建产物，启动程序，核对接收服务、18 个 MCP 工具和标题栏命中位置，最后正常关闭应用。测试关闭了局域网广播，实机发现和控制另按[验收步骤](production.md)检查。
 
 Mac 上可在苹果菜单的「关于本机」中查看芯片或处理器。两个平台分别编译并运行本机测试，两个 macOS 应用包各自使用临时签名。发布到 GitHub Release 时，工作流检查三个 ZIP 的完整性，并附上 `SHA256SUMS.txt`。在三个文件所在目录，macOS 可运行 `shasum -a 256 -c SHA256SUMS.txt`。只下载一个文件时可单独计算其哈希，Windows 使用 `Get-FileHash -Algorithm SHA256 <文件名>`，macOS 使用 `shasum -a 256 <文件名>`。
 
@@ -68,7 +68,7 @@ python scripts/package.py windows --target (Join-Path target $target)
 $bundle = Get-ChildItem -Path dist -Filter 'LumaPort-*-Windows-x64.zip' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $unpacked = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
 Expand-Archive -LiteralPath $bundle.FullName -DestinationPath $unpacked
-pwsh -File scripts/smoke.ps1 -Exe (Join-Path $unpacked LumaPort.exe)
+pwsh -File scripts/smoke.ps1 -Exe (Join-Path $unpacked LumaPort.exe) -CheckWindow
 ```
 
 MSVC 分发包静态链接编译器运行库。以上命令在独立 PowerShell 会话执行，显式指定目标以隔离宿主构建工具。若设置了自定义 Cargo 输出路径，请将 `Join-Path target` 中的 `target` 换为该路径。使用 GNU 时，令 `$target` 为 `x86_64-pc-windows-gnu`，跳过 MSVC 环境变量，在清单命令末尾加上 `--mingw <MINGW64安装目录>`。

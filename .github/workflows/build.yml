@@ -33,6 +33,9 @@ jobs:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     strategy:
       fail-fast: false
       matrix:
@@ -72,8 +75,6 @@ jobs:
 
       - name: Test and package macOS for Apple silicon and Intel
         if: runner.os == 'macOS'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
@@ -90,12 +91,19 @@ jobs:
         run: |
           # An explicit target keeps target flags away from host build tools.
           target=x86_64-pc-windows-msvc
-          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
           cargo build --release --locked --target "$target"
           cargo clippy --release --locked --target "$target" --all-targets -- -D warnings
           cargo test --release --locked --target "$target"
           python scripts/notices.py dist/THIRD_PARTY.txt --target "$target"
           python scripts/package.py windows --target "target/$target"
+
+      - name: Replay a moving screen with two concurrent MCP clients
+        env:
+          LUMAPORT_BENCH_FRAMES: "600"
+          LUMAPORT_BENCH_FPS: "30"
+        run: |
+          host=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          cargo test --release --locked --target "$host" integration::stream::sustained_preview -- --ignored --exact --nocapture
 
       - name: Launch the packaged Windows application and check its local services
         if: runner.os == 'Windows'
@@ -104,7 +112,7 @@ jobs:
           $zip = Get-Item -Path 'dist/LumaPort-*-Windows-x64.zip'
           $stage = Join-Path $env:RUNNER_TEMP 'lumaport-smoke'
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $stage
-          ./scripts/smoke.ps1 -Exe (Join-Path $stage 'LumaPort.exe')
+          ./scripts/smoke.ps1 -Exe (Join-Path $stage 'LumaPort.exe') -CheckWindow
 
       - name: Upload macOS for Apple silicon
         if: runner.os == 'macOS'
