@@ -21,6 +21,60 @@ async fn sustained_preview() -> Result<()> {
     serve(move |hub, port| replay(hub, port, count, fps)).await
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StartDelay {
+    // The preceding iteration was still busy when this frame became due.
+    carried: Duration,
+    // Time after max(entry, deadline) up to the actual send start.
+    wait_overrun: Duration,
+}
+
+impl StartDelay {
+    fn at(deadline: Instant, entry: Instant, began: Instant) -> Self {
+        Self {
+            carried: entry.saturating_duration_since(deadline),
+            wait_overrun: began.saturating_duration_since(deadline.max(entry)),
+        }
+    }
+
+    fn total(self) -> Duration {
+        self.carried + self.wait_overrun
+    }
+}
+
+struct Sent {
+    seq: u64,
+    start: StartDelay,
+    decode: Duration,
+    published: Instant,
+    service: Duration,
+}
+
+impl Sent {
+    fn elapsed(&self) -> Duration {
+        self.start.total() + self.service
+    }
+}
+
+#[test]
+fn delayed_start_does_not_blame_previous_work_on_the_timer() {
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let deadline = t + ms(10);
+    for (entry, began, previous, overrun) in [
+        (0, 10, 0, 0),
+        (3, 19, 0, 9),
+        (10, 13, 0, 3),
+        (25, 25, 15, 0),
+        (25, 28, 15, 3),
+    ] {
+        let delay = StartDelay::at(deadline, t + ms(entry), t + ms(began));
+        assert_eq!(delay.carried, ms(previous));
+        assert_eq!(delay.wait_overrun, ms(overrun));
+        assert_eq!(delay.total(), ms(began - 10));
+    }
+}
+
 fn replay(hub: Hub, port: u16, count: u64, fps: u64) -> Result<()> {
     let (wake, frames) = mpsc::sync_channel(1);
     let mut send = crate::receiver::test_stream::moving_screen(hub.video.clone(), move || {
@@ -87,8 +141,9 @@ fn replay(hub: Hub, port: u16, count: u64, fps: u64) -> Result<()> {
     let mut sent = Vec::with_capacity(count as usize - 1);
     for i in 1..count {
         let desired = scheduled(i);
-        thread::sleep(desired.saturating_duration_since(Instant::now()));
-        let awake = Instant::now();
+        let entry = Instant::now();
+        thread::sleep(desired.saturating_duration_since(entry));
+        let began = Instant::now();
         send(i as usize);
         let f = hub.video.latest()?;
         ensure!(f.seq == i + 1, "missing output for payload {i}");
@@ -96,34 +151,51 @@ fn replay(hub: Hub, port: u16, count: u64, fps: u64) -> Result<()> {
         let y = 80 + ((i as i32 % 120) * 30 % 3300 - 1650).unsigned_abs() as usize + 24;
         let point = f.rgb.get_pixel(x as _, y as _);
         ensure!(point[0] > 200 && point[1] < 65, "stale cursor at frame {i}");
-        sent.push((
-            f.seq,
-            awake.saturating_duration_since(desired),
-            f.decode,
-            f.at,
-            Instant::now().saturating_duration_since(desired),
-        ));
+        let end = Instant::now();
+        sent.push(Sent {
+            seq: f.seq,
+            start: StartDelay::at(desired, entry, began),
+            decode: f.decode,
+            published: f.at,
+            service: end.duration_since(began),
+        });
     }
     let (times, recovered) = ui.join().unwrap()?;
     ensure!(!times.is_empty(), "no preview samples");
-    let &(seq, wake, decode, _, worst) = sent.iter().max_by_key(|f| f.4).unwrap();
+    let slow = sent.iter().max_by_key(|s| s.elapsed()).unwrap();
+    let worst = slow.elapsed();
+    let (seq, wake, decode) = (slow.seq, slow.start.total(), slow.decode);
     println!("stream {count} frames at {fps} fps, full decode, final UI sequence {count}, advanced {recovered} frames after stall, maximum sender lag {worst:?}");
     println!("worst sender seq={seq} wake={wake:?} decode={decode:?} total={worst:?}");
+    println!(
+        "worst sender split carried={:?} wait_overrun={:?} service={:?}",
+        slow.start.carried, slow.start.wait_overrun, slow.service
+    );
     let mut total = Vec::with_capacity(times.len());
     let mut preview = Vec::with_capacity(times.len());
     for (seq, end) in times {
         // The warmup IDR is sequence 1. The first timed send is sequence 2.
-        let &(id, _, _, published, _) = &sent[seq as usize - 2];
+        let Sent {
+            seq: id, published, ..
+        } = sent[seq as usize - 2];
         ensure!(seq == id && end >= published, "invalid display timestamp");
         total.push(end.saturating_duration_since(scheduled(seq - 1)));
         preview.push(end.duration_since(published));
     }
     let warmed = &sent[14..];
-    let wake: Vec<_> = warmed.iter().map(|f| f.1).collect();
-    let decode: Vec<_> = warmed.iter().map(|f| f.2).collect();
     for (name, samples) in [
-        ("scheduled_to_wake", wake),
-        ("decode", decode),
+        // Keep the original metric for comparisons with earlier runs.
+        (
+            "scheduled_to_wake",
+            warmed.iter().map(|s| s.start.total()).collect(),
+        ),
+        ("carried", warmed.iter().map(|s| s.start.carried).collect()),
+        (
+            "wait_overrun",
+            warmed.iter().map(|s| s.start.wait_overrun).collect(),
+        ),
+        ("sender_service", warmed.iter().map(|s| s.service).collect()),
+        ("decode", warmed.iter().map(|s| s.decode).collect()),
         ("published_to_ui", preview),
         ("schedule_to_ui", total),
     ] {
