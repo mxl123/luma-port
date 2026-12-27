@@ -29,6 +29,44 @@ def release_binary(path):
     return blob
 
 
+def windows_imports(blob, pe):
+    """Read direct PE32+ loader imports without executing a cross-built app."""
+    invalid = ValueError("Invalid Windows import table")
+    optional = pe + 24
+    count = struct.unpack_from("<H", blob, pe+6)[0]
+    length = struct.unpack_from("<H", blob, pe+20)[0]
+    sections = optional + length
+    if not 1 <= count <= 96 or length < 128 or sections + 40*count > len(blob):
+        raise invalid
+    if struct.unpack_from("<I", blob, optional+108)[0] < 2:
+        raise invalid
+    start, size = struct.unpack_from("<II", blob, optional+120)
+    ranges = [struct.unpack_from("<III", blob, sections + i*40 + 12) for i in range(count)]
+
+    def locate(rva):
+        for address, raw_size, raw in ranges:
+            if address <= rva < address + raw_size and raw + raw_size <= len(blob):
+                return raw + rva - address, raw + raw_size
+        raise invalid
+
+    first, end = locate(start)
+    if size < 40 or first + size > end:
+        raise invalid
+    names = set()
+    for pos in range(first, first+size-19, 20):
+        descriptor = struct.unpack_from("<5I", blob, pos)
+        if not any(descriptor):
+            if not names:
+                raise invalid
+            return names
+        name, stop = locate(descriptor[3])
+        nul = blob.find(b"\0", name, min(name+260, stop))
+        if nul <= name or not blob[name:nul].isascii():
+            raise invalid
+        names.add(blob[name:nul].decode("ascii").lower())
+    raise invalid
+
+
 def windows_executable(path):
     blob = release_binary(path)
     # A PE32+ AMD64 GUI application. Reject a test console or the wrong target.
@@ -40,6 +78,14 @@ def windows_executable(path):
             or struct.unpack_from("<H", blob, pe+24)[0] != 0x20b
             or struct.unpack_from("<H", blob, pe+92)[0] != 2):
         raise ValueError(f"Expected a Windows x64 GUI executable in {path}")
+    # Build hosts may already have a compiler runtime installed. A successful
+    # smoke test there does not prove that the ZIP can start on a clean PC.
+    extra = sorted(dll for dll in windows_imports(blob, pe)
+                   if re.match(r"(vcruntime|msvcp|concrt|vcomp)[0-9]", dll)
+                   or dll.startswith(("libwinpthread", "libstdc++", "libgcc_s", "msys-")))
+    if extra:
+        raise ValueError("Unbundled compiler runtime: " + ", ".join(extra) +
+                         ". Use the static release instructions in docs/build.md.")
     return blob
 
 

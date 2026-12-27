@@ -12,6 +12,8 @@
 | Intel Mac | `macOS-Intel-x86_64.zip` |
 | Windows x64 | `Windows-x64.zip` |
 
+手动构建候选版时选择要验证的分支，取消勾选「Publish artifacts to a GitHub Release」。Windows 作业解压自己的构建产物，启动程序，核对接收服务与 18 个 MCP 工具，最后正常关闭应用。测试关闭了局域网广播，实机发现和控制另按[验收步骤](production.md)检查。
+
 Mac 上可在苹果菜单的「关于本机」中查看芯片或处理器。两个平台分别编译并运行本机测试，两个 macOS 应用包各自使用临时签名。发布到 GitHub Release 时，工作流检查三个 ZIP 的完整性，并附上 `SHA256SUMS.txt`。在三个文件所在目录，macOS 可运行 `shasum -a 256 -c SHA256SUMS.txt`。只下载一个文件时可单独计算其哈希，Windows 使用 `Get-FileHash -Algorithm SHA256 <文件名>`，macOS 使用 `shasum -a 256 <文件名>`。
 
 ## 首次构建前
@@ -42,6 +44,12 @@ cargo test --manifest-path vendor/tapveo/Cargo.toml --workspace
 
 [性能测试](performance.md)列出模拟 ESP、持续解码、并发截图和可选的窗口回放方法。发行包内的 `scripts/check_live.py` 只读检查本机 MCP，使用 `--seconds 30 --require-stream` 可检查持续投屏。
 
+### 窗口与动效验证
+
+两端共享 egui 的内容、主题和交互，窗口按钮与操作由平台适配。macOS 将内容延伸到系统标题栏并保留原生窗口按钮。Windows 使用合并标题栏，在系统消息中处理拖动、调整尺寸和最大化按钮命中。分别检查窗口拖动、双击、最大化与还原、边缘缩放、系统快捷键，以及 Windows 11 贴靠布局。最小窗口为 720 × 390 个逻辑点。
+
+应用启动时读取系统的动态效果偏好。也可以设置环境变量 `LUMAPORT_REDUCE_MOTION=1` 后启动，直接查看终态。正常模式中侧栏展开约 320 毫秒，镜像入场约 500 毫秒。指针移近预览时立即结束入场动画，操作不等待动画播放。配对码来自本机设置，逐位过渡不改变有效期。
+
 ### 维护图标与配对图
 
 常规编译直接读取 `assets/brand` 里已提交的 PNG、ICO 和 ICNS。编辑 `mark.svg` 或 `handset.svg` 后，在独立的临时工具目录安装 `@resvg/resvg-js@2.6.2`，把 `NODE_PATH` 指向该目录的 `node_modules`，回到源码根目录运行 `node scripts/render_brand.cjs`。复核生成的 PNG、Windows 任务栏小图标和 Mac 高分屏图标，一起提交资源。这个过程只用于维护原画，应用不依赖 Node.js。
@@ -51,17 +59,23 @@ cargo test --manifest-path vendor/tapveo/Cargo.toml --workspace
 安装 Visual Studio 的 C++ 桌面开发工具和 Windows SDK，使用 Rust MSVC 工具链。也可使用 `stable-x86_64-pc-windows-gnu` 与 MSYS2 MINGW64，确保同一前缀下的 `g++`、`ar`、`windres` 在 PATH。GNU 构建脚本优先使用静态的 C++ 和 winpthread 库。Windows 构建会编译 `src/receiver/mf.cpp`，需要包含 Media Foundation 头文件和导入库的工具链。0.1.1 的真机测试使用 GNU 工具链和 Media Foundation，编译前设置了 `OPENH264_NO_ASM=1`，仅影响备用解码器。
 
 ```powershell
-cargo build --release --locked
+$target = 'x86_64-pc-windows-msvc'
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --release --locked --target $target
 New-Item -ItemType Directory -Force dist | Out-Null
-python scripts/notices.py dist/THIRD_PARTY.txt --target x86_64-pc-windows-msvc
-python scripts/package.py windows
+python scripts/notices.py dist/THIRD_PARTY.txt --target $target
+python scripts/package.py windows --target (Join-Path target $target)
 $bundle = Get-ChildItem -Path dist -Filter 'LumaPort-*-Windows-x64.zip' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $unpacked = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
 Expand-Archive -LiteralPath $bundle.FullName -DestinationPath $unpacked
 pwsh -File scripts/smoke.ps1 -Exe (Join-Path $unpacked LumaPort.exe)
 ```
 
-使用 GNU 时，将清单命令中的目标改为 `x86_64-pc-windows-gnu`，并追加 `--mingw <MINGW64安装目录>`。冒烟测试会尝试在本机启动打包后的程序、确认 MCP 和接收器监听、列出工具并正常退出。请先关闭其他 LumaPort 实例及占用 47100 的旧接收器。启动测试会使用当前用户的配置。建议使用独立测试账户，结束后可移除这次解压的临时目录。
+MSVC 分发包静态链接编译器运行库。以上命令在独立 PowerShell 会话执行，显式指定目标以隔离宿主构建工具。若设置了自定义 Cargo 输出路径，请将 `Join-Path target` 中的 `target` 换为该路径。使用 GNU 时，令 `$target` 为 `x86_64-pc-windows-gnu`，跳过 MSVC 环境变量，在清单命令末尾加上 `--mingw <MINGW64安装目录>`。
+
+打包脚本读取 PE 文件的直接导入表，若需要单独安装的 VC 或 MinGW 运行库会拒绝打包。还需在没有开发环境的 Windows 上验证动态加载的媒体与图形组件。
+
+冒烟测试会尝试在本机启动打包后的程序、确认 MCP 和接收器监听、列出工具并正常退出。请先关闭其他 LumaPort 实例及占用 47100 的旧接收器。启动测试会使用当前用户的配置。建议使用独立测试账户，结束后可移除这次解压的临时目录。
 
 ## macOS 分架构打包
 

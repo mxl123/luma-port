@@ -40,9 +40,11 @@ jobs:
           - platform: macOS (Apple silicon and Intel)
             runner: macos-26-intel
             python: python3
+            cache_suffix: ''
           - platform: Windows x64
             runner: windows-2025
             python: python
+            cache_suffix: -static-crt
     defaults:
       run:
         shell: bash
@@ -66,7 +68,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: ${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**/Cargo.toml') }}
+          key: ${{ matrix.runner }}${{ matrix.cache_suffix }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**/Cargo.toml') }}
 
       - name: Test and package macOS for Apple silicon and Intel
         if: runner.os == 'macOS'
@@ -86,11 +88,14 @@ jobs:
       - name: Test and package Windows x64
         if: runner.os == 'Windows'
         run: |
-          cargo build --release --locked
-          cargo clippy --release --locked --all-targets -- -D warnings
-          cargo test --release --locked
-          python scripts/notices.py dist/THIRD_PARTY.txt --target x86_64-pc-windows-msvc
-          python scripts/package.py windows
+          # An explicit target keeps target flags away from host build tools.
+          target=x86_64-pc-windows-msvc
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --locked --target "$target"
+          cargo clippy --release --locked --target "$target" --all-targets -- -D warnings
+          cargo test --release --locked --target "$target"
+          python scripts/notices.py dist/THIRD_PARTY.txt --target "$target"
+          python scripts/package.py windows --target "target/$target"
 
       - name: Launch the packaged Windows application and check its local services
         if: runner.os == 'Windows'

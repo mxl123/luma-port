@@ -13,14 +13,51 @@ class ReleaseBinaryTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "lumaport"
 
-    def test_windows_architecture_subsystem_and_offsets(self):
+    @staticmethod
+    def windows_fixture(import_name=b"KERNEL32.dll"):
+        # PE32+ with one mapped .idata section, one DLL and a null descriptor.
         pe = 128
-        exe = bytearray(512)
+        exe = bytearray(1024)
         exe[:2] = b"MZ"
         struct.pack_into("<I", exe, 60, pe)
-        struct.pack_into("<4sH", exe, pe, b"PE\0\0", 0x8664)
+        struct.pack_into("<4sHH", exe, pe, b"PE\0\0", 0x8664, 1)
+        struct.pack_into("<H", exe, pe+20, 240)
         struct.pack_into("<H", exe, pe+24, 0x20b)
         struct.pack_into("<H", exe, pe+92, 2)
+        struct.pack_into("<I", exe, pe+24+108, 16)
+        struct.pack_into("<II", exe, pe+24+120, 0x1000, 40)
+        struct.pack_into("<8s4I", exe, pe+24+240, b".idata", 512, 0x1000, 512, 512)
+        struct.pack_into("<I", exe, 512+12, 0x1080)
+        exe[640:640+len(import_name)] = import_name
+        return exe
+
+    def test_windows_rejects_unbundled_compiler_runtimes(self):
+        for name in [b"VCRUNTIME140.dll", b"vcruntime140_1.DLL", b"MSVCP140.dll",
+                     b"libgcc_s_seh-1.dll", b"libwinpthread-1.dll", b"libstdc++-6.dll"]:
+            with self.subTest(dll=name):
+                self.path.write_bytes(self.windows_fixture(name))
+                with self.assertRaisesRegex(ValueError, "runtime"):
+                    windows_executable(self.path)
+        # A message containing a DLL name is not a loader dependency.
+        for name in [b"api-ms-win-crt-stdio-l1-1-0.dll", b"msvcp_win.dll"]:
+            exe = self.windows_fixture(name)
+            exe[700:716] = b"VCRUNTIME140.dll"
+            self.path.write_bytes(exe)
+            self.assertEqual(windows_executable(self.path), exe)
+
+    def test_invalid_windows_imports(self):
+        for offset, value in [(128+24+120, 1), (128+24+124, 20), (512+12, 0x8888),
+                              (128+24+240+20, 2000), (128+24+108, 0)]:
+            with self.subTest(offset=offset):
+                exe = self.windows_fixture()
+                struct.pack_into("<I", exe, offset, value)
+                self.path.write_bytes(exe)
+                with self.assertRaisesRegex(ValueError, "import"):
+                    windows_executable(self.path)
+
+    def test_windows_architecture_subsystem_and_offsets(self):
+        pe = 128
+        exe = self.windows_fixture()
         self.path.write_bytes(exe)
         self.assertEqual(windows_executable(self.path), exe)
         for offset, value in [(60, 500), (pe+4, 0xaa64), (pe+24, 0x10b), (pe+92, 3)]:
