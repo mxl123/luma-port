@@ -22,11 +22,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/lumaport-dark.png">
-    <img src="docs/lumaport.png" width="860" alt="LumaPort waiting for an AirPlay stream on the left, with ESP32 connection settings, pointer modes and the MCP URL on the right">
+    <img src="docs/lumaport.png" width="860" alt="LumaPort waiting for iPhone mirroring with Connect ESP32 and Settings at the top right">
   </picture>
 </p>
 
-The desktop interface and detailed guides are in Chinese. Key controls are shown below with their on-screen labels.
+Windows and macOS share one interface. Open the controls and settings from the title bar. The [Windows controls](docs/lumaport-windows.png) and [pairing, mirroring and pause demo](docs/lumaport-motion.mp4) show the Windows build running under Wine with synthetic data. The app and detailed guides are in Chinese. The steps below include each on-screen label.
 
 ## Open the app
 
@@ -35,7 +35,7 @@ The desktop interface and detailed guides are in Chinese. Key controls are shown
 | macOS 12 or later | `macOS-universal` for either processor, or choose `Apple-Silicon-arm64` or `Intel-x86_64` | `LumaPort.app` |
 | Windows 10 / 11 x64 | `Windows-x64` | `LumaPort.exe` |
 
-Quit any previous version and extract the archive. The app runs without development tools. Test builds may lack a publisher signature or Apple notarization. Verify the source and checksum before opening. You can keep using Tapveo v0.4.1 on the board. [Connect your iPhone](#connect-your-iphone) to get started. To investigate lag, open Device → Connection Diagnostics (设备 → 连接诊断).
+Quit any previous version and extract the archive. The app runs without development tools. Test builds may lack a publisher signature or Apple notarization. Verify the source and checksum before opening. You can keep using Tapveo v0.4.1 on the board. [Connect your iPhone](#connect-your-iphone) to get started. To investigate lag, open Settings → Connection Diagnostics (设置 → 连接诊断).
 
 ## How it works
 
@@ -52,14 +52,16 @@ Mirroring is video only. You can preview landscape video, but coordinate-based i
 
 1. **Mirror the screen.** Connect the computer and iPhone to the same trusted local network. In Control Center on the iPhone, open Screen Mirroring (屏幕镜像) and select **LumaPort**. If prompted for a PIN, click Show PIN (显示配对码) in the center of the desktop window.
 2. **Connect the board.** Use a **Seeed Studio XIAO ESP32-S3** running Tapveo v0.4.1. Connect it to the computer with a USB data cable, then pair `iphone-mcp-XXXX` in the iPhone’s Bluetooth settings. For a blank board, follow the [firmware installation guide](docs/board.md) first.
-3. **Calibrate the pointer.** Enable AssistiveTouch (辅助触控) on the iPhone, set the pointer color to red and keep the phone upright. Check that the mirrored phone is the one paired over Bluetooth. On a harmless test screen, select the serial port in Controls (操控) and click Connect Board (连接控制板). The first portrait session attempts calibration automatically. Check the portrait dimensions and use Calibrate Pointer (校准指针) to retry.
-4. **Try the preview.** Click, press and hold, drag or scroll. Press Esc to pause input. Visual Correction (视觉校正) is the default. For repeated taps on low-risk, large buttons after calibration, try Fast Estimate (快速估算). If the pointer drifts, click Reset Pointer (指针归零). See [pointer tracking and calibration](docs/control.md).
+3. **Calibrate the pointer.** Enable AssistiveTouch (辅助触控) on the iPhone, set the pointer color to red and keep the phone upright. Check that the mirrored phone is the one paired over Bluetooth. On a harmless test screen, click Connect ESP32 (连接 ESP32) in the upper right, choose the serial port and click Connect Board (连接控制板). The first portrait session attempts calibration automatically. Check the portrait dimensions and use Calibrate Pointer (校准指针) to retry.
+4. **Try the preview.** Click, press and hold, drag or scroll. Press Esc to pause input. Visual Correction (视觉校正) is the default. For repeated taps on low-risk, large buttons after calibration, try Fast Estimate (快速估算). If the pointer drifts, open Settings (设置) and expand 设备尺寸与指针归零 to reset the pointer (指针归零). See [pointer tracking and calibration](docs/control.md).
+
+In Controls (操控), double-click the scroll speed slider to reset it to 100%. Enable Pointer Guides (指针辅助) to see phone coordinates. Keyboard (键盘输入) reveals the key controls. Copy Frame (复制画面) sends the original frame of the approved session to the system clipboard.
 
 > **Still unable to connect after entering the PIN?** Click Compatibility Mode (兼容投屏) on the computer and select **LumaPort Link** on the iPhone. This allows devices on the same network to start mirroring without a PIN. Check the preview before clicking Confirm Session (确认本次投屏). MCP screenshots and input stay blocked until you approve each new session. Restarting the app restores PIN mode. [Troubleshoot mirroring](docs/receiver.md)
 
 ## Connect an AI client
 
-Open the MCP tab and copy the full URL, JSON configuration or Codex TOML. Use a client that supports **Streamable HTTP** on the same computer. The server listens only on `127.0.0.1` and uses port `17861` by default.
+Open Settings (设置), switch to the MCP tab and copy the full URL, JSON configuration or Codex TOML. Use a client that supports **Streamable HTTP** on the same computer. The server listens only on `127.0.0.1` and uses port `17861` by default.
 
 ```json
 {
@@ -93,7 +95,7 @@ The region uses the phone’s mapped coordinates in the order `[left, top, width
 
 ## Performance in 0.2.0
 
-Use Low Latency (低延迟) in Controls, then reconnect mirroring to request a 1080-pixel long edge at up to 60 fps. Device → Connection Diagnostics (设备 → 连接诊断) reports decode, preview submission and board response times. The desktop estimate setting only applies to manual gestures. Enabling `tap(fast=true)` requires separate consent in the MCP tab for this session.
+Use Low Latency (低延迟) in Settings (设置), then reconnect mirroring to request a 1080-pixel long edge at up to 60 fps. Settings → Connection Diagnostics (设置 → 连接诊断) reports decode, preview submission and board response times. The desktop estimate setting only applies to manual gestures. Enabling `tap(fast=true)` requires separate consent in the MCP tab for this session.
 
 See [benchmarks and limits](docs/performance.md) and the [device acceptance checklist](docs/production.md). The measurements below belong to the previous release.
 
