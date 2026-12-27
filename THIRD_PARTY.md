@@ -27,12 +27,13 @@ Windows 和 macOS 分别优先使用系统的 Media Foundation 与 VideoToolbox�
 | Windows 图形后端 | [wgpu 27.0.1](https://crates.io/crates/wgpu/27.0.1) | MIT OR Apache-2.0 |
 | 色彩转换 | [yuv 0.8.23](https://crates.io/crates/yuv/0.8.23) | BSD-3-Clause OR Apache-2.0 |
 | 截图编码 | [turbojpeg 1.6.0](https://crates.io/crates/turbojpeg/1.6.0) 和 [turbojpeg-sys 1.2.0](https://crates.io/crates/turbojpeg-sys/1.2.0) | Rust 绑定为 Unlicense OR MIT，libjpeg-turbo 另附声明 |
-| 中文备用字体 | [Noto Sans SC](https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanssc) 的 LumaPort UI 子集 | [OFL-1.1](licenses/OFL-NotoSansSC.txt) |
-| 界面默认字体 | [epaint_default_fonts 0.33.3](https://crates.io/crates/epaint_default_fonts/0.33.3) | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 |
+| 界面字体 | [Noto Sans SC](https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanssc) 的 LumaPort UI 子集 | [OFL-1.1](licenses/OFL-NotoSansSC.txt) |
+| 数字和状态 | [Azeret Mono](https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/azeretmono) 的 LumaPort Mono 子集 | [OFL-1.1](licenses/OFL-AzeretMono.txt) |
+| 备用字体 | [epaint_default_fonts 0.33.3](https://crates.io/crates/epaint_default_fonts/0.33.3) | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 |
 
 This software is based in part on the work of the Independent JPEG Group.
 
-libjpeg-turbo 的 LICENSE.md 与 README.ijg 随发行包的 THIRD_PARTY.txt 提供。LumaPort UI 是由 [subset_font.py](scripts/subset_font.py) 提取、固定字重并改名的两个字体子集，来源提交为 `d50d12f162efc7bde4ce60f64b03949c56c9f317`。
+libjpeg-turbo 的 LICENSE.md 与 README.ijg 随发行包的 THIRD_PARTY.txt 提供。LumaPort UI 和 LumaPort Mono 由 [subset_font.py](scripts/subset_font.py) 提取子集、固定字重并改名，来源提交为 `d50d12f162efc7bde4ce60f64b03949c56c9f317`。
 
 ## 从源码重新构建或替换投屏库
 

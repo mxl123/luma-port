@@ -38,7 +38,7 @@ cargo test --locked --release
 cargo test --manifest-path vendor/tapveo/Cargo.toml --workspace
 ```
 
-截图编码的 libjpeg-turbo 随 `turbojpeg-sys` 一起由 CMake 编译。正常构建使用仓库内的中文字体子集。界面新增汉字后，按 [subset_font.py](../scripts/subset_font.py) 的说明，使用脚本所列版本的字体和 fontTools 重新生成两个 TTF，核对源文件校验值并提交更新。无需在用户机器上安装这两项构建工具。
+截图编码的 libjpeg-turbo 随 `turbojpeg-sys` 一起由 CMake 编译。正常构建使用仓库内的 Noto Sans SC 与 Azeret Mono 字体子集。界面新增汉字后，按 [subset_font.py](../scripts/subset_font.py) 的说明，使用脚本所列版本的字体和 fontTools 重新生成四个 TTF，核对源文件校验值并提交更新。无需在用户机器上安装这两项构建工具。
 
 [性能测试](performance.md)列出模拟 ESP、持续解码、并发截图和可选的窗口回放方法。发行包内的 `scripts/check_live.py` 只读检查本机 MCP，使用 `--seconds 30 --require-stream` 可检查持续投屏。
 

@@ -95,6 +95,9 @@ def generate(targets, mingw):
                   "", "LumaPort UI | Noto Sans SC subset, OFL-1.1",
                   "https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanssc"])
     attach(ROOT, [ROOT / "licenses" / "OFL-NotoSansSC.txt"])
+    lines.extend(["", "LumaPort Mono | Azeret Mono subset, OFL-1.1",
+                  "https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/azeretmono"])
+    attach(ROOT, [ROOT / "licenses" / "OFL-AzeretMono.txt"])
     lines.extend(["", "Tapveo Core | Host libraries"])
     attach(ROOT, [TAPVEO / "LICENSE", TAPVEO / "NOTICE.md"])
     lines.extend(["", "Tapveo Core | XIAO ESP32-S3 firmware",

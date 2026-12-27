@@ -87,67 +87,54 @@ fn system_fonts(use_system: bool) -> FontDefinitions {
         fonts.font_data.insert(name.into(), face.into());
         true
     };
-    let (latin, bold, cjk, cjk_bold) = if cfg!(windows) {
-        (
-            load("system", r"C:\Windows\Fonts\segoeui.ttf", 0),
-            load("semibold", r"C:\Windows\Fonts\seguisb.ttf", 0),
-            load("cjk", r"C:\Windows\Fonts\msyh.ttc", 0)
-                || load("cjk", r"C:\Windows\Fonts\simhei.ttf", 0),
-            load("cjk-bold", r"C:\Windows\Fonts\msyhbd.ttc", 0),
-        )
+    // All shipped strings keep the same glyphs and metrics on both platforms.
+    // System fonts cover device names, paths and other user-provided text.
+    let cjk = if cfg!(windows) {
+        load("cjk", r"C:\Windows\Fonts\msyh.ttc", 0)
+            || load("cjk", r"C:\Windows\Fonts\simhei.ttf", 0)
     } else {
-        (
-            load("system", "/System/Library/Fonts/SFNS.ttf", 0),
-            load("semibold", "/System/Library/Fonts/HelveticaNeue.ttc", 1),
-            load("cjk", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0)
-                || load("cjk", "/System/Library/Fonts/PingFang.ttc", 0)
-                || load("cjk", "/System/Library/Fonts/STHeiti Light.ttc", 1)
-                || load("cjk", "/System/Library/Fonts/Supplemental/Songti.ttc", 0),
-            load("cjk-bold", "/System/Library/Fonts/Hiragino Sans GB.ttc", 2),
-        )
+        load("cjk", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0)
+            || load("cjk", "/System/Library/Fonts/PingFang.ttc", 0)
+            || load("cjk", "/System/Library/Fonts/STHeiti Light.ttc", 1)
     };
-    if cjk {
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push("cjk".into());
+    for (name, bytes) in [
+        (
+            "regular",
+            include_bytes!("../../assets/LumaPortUI-Regular.ttf").as_slice(),
+        ),
+        (
+            "heading",
+            include_bytes!("../../assets/LumaPortUI-Medium.ttf").as_slice(),
+        ),
+        (
+            "title",
+            include_bytes!("../../assets/LumaPortUI-Bold.ttf").as_slice(),
+        ),
+        (
+            "digits",
+            include_bytes!("../../assets/LumaPortMono-Regular.ttf").as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), FontData::from_static(bytes).into());
+    }
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        let face = fonts.families.entry(family.clone()).or_default();
+        if family == FontFamily::Proportional {
+            face.insert(0, "regular".into());
+        } else {
+            face.push("regular".into());
+        }
+        if cjk {
+            face.push("cjk".into());
         }
     }
-    // Windows can be installed without the optional East Asian fonts.
-    // Include the application's Chinese glyphs as a last-resort fallback.
-    fonts.font_data.insert(
-        "luma-sc".into(),
-        FontData::from_static(include_bytes!("../../assets/LumaPortUI-Regular.ttf")).into(),
-    );
-    fonts.font_data.insert(
-        "luma-sc-bold".into(),
-        FontData::from_static(include_bytes!("../../assets/LumaPortUI-Semibold.ttf")).into(),
-    );
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("luma-sc".into());
+    for name in ["heading", "title", "digits"] {
+        let mut face = fonts.families[&FontFamily::Proportional].clone();
+        face.insert(0, name.into());
+        fonts.families.insert(FontFamily::Name(name.into()), face);
     }
-    let body = fonts.families.entry(FontFamily::Proportional).or_default();
-    if latin {
-        body.insert(0, "system".into());
-    }
-    let mut heading = body.clone();
-    heading.pop();
-    if bold {
-        heading.push("luma-sc-bold".into());
-    } else {
-        heading.insert(0, "luma-sc-bold".into());
-    }
-    if cjk_bold {
-        heading.insert(0, "cjk-bold".into());
-    }
-    if bold {
-        heading.insert(0, "semibold".into());
-    }
-    fonts
-        .families
-        .insert(FontFamily::Name("heading".into()), heading);
     fonts
 }
 
