@@ -63,11 +63,8 @@ fn main() -> eframe::Result {
         .build()
         .expect("Tokio");
     let _active = rt.enter();
-    let icon = eframe::egui::IconData {
-        width: 256,
-        height: 256,
-        rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")).to_vec(),
-    };
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/icon.png"))
+        .expect("bundled LumaPort icon");
     let initial = [1088.0, 748.0];
     #[cfg(debug_assertions)]
     let initial = std::env::var("LUMAPORT_TEST_SIZE")

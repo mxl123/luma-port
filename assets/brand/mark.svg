@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>LumaPort</title>
+  <defs>
+    <linearGradient id="enamel" x1=".19" y1="0" x2=".8" y2="1">
+      <stop stop-color="#36383D"/>
+      <stop offset=".5" stop-color="#1E2024"/>
+      <stop offset="1" stop-color="#131417"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#777A81"/>
+      <stop offset=".45" stop-color="#35363B"/>
+      <stop offset="1" stop-color="#131418"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#enamel)" stroke="url(#rim)" stroke-width="3" d="M128 3C82 3 60 3 42 11C28 17 17 28 11 42C3 60 3 82 3 128S3 196 11 214C17 228 28 239 42 245C60 253 82 253 128 253S196 253 214 245C228 239 239 228 245 214C253 196 253 174 253 128S253 60 245 42C239 28 228 17 214 11C196 3 174 3 128 3Z"/>
+  <g fill="none" stroke="#F9F9FB" stroke-width="18" stroke-linecap="round">
+    <path d="M55 172V81Q55 49 87 49H145Q177 49 177 81V108"/>
+    <path d="M88 205H125" stroke-width="15"/>
+  </g>
+  <path fill="#FF5A1F" d="M115 119Q113 112 120 114L212 149Q219 152 212 155L174 171L157 209Q154 216 151 209Z"/>
+</svg>

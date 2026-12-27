@@ -10,7 +10,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import zipfile
-import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text("utf-8"), re.M)[1]
@@ -64,22 +63,6 @@ def mac_executable(inputs):
     return out
 
 
-def icon(release):
-    # The build script renders the same 256-pixel RGBA icon for both platforms.
-    data = max(release.glob("build/lumaport*/**/icon.rgba"), key=os.path.getmtime).read_bytes()
-    assert len(data) == 256 * 1024
-
-    def chunk(tag, payload):
-        return (struct.pack(">I", len(payload)) + tag + payload +
-                struct.pack(">I", zlib.crc32(tag + payload)))
-
-    rows = b"".join(b"\0" + data[i:i+1024] for i in range(0, len(data), 1024))
-    png = (b"\x89PNG\r\n\x1a\n" +
-           chunk(b"IHDR", struct.pack(">2I5B", 256, 256, 8, 6, 0, 0, 0)) +
-           chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
-    return struct.pack(">4sI4sI", b"icns", len(png)+16, b"ic08", len(png)+8) + png
-
-
 def mac_bundle(target, root, signer, arch):
     arches = [arch] if arch else MAC_ARCHES
     binaries = {a: target / f"{a}-apple-darwin" / "release/lumaport" for a in arches}
@@ -91,7 +74,7 @@ def mac_bundle(target, root, signer, arch):
     main.chmod(0o755)
     resources = contents / "Resources"
     resources.mkdir()
-    (resources / "LumaPort.icns").write_bytes(icon(binaries[arch or "aarch64"].parent))
+    shutil.copyfile(ROOT / "assets/brand/LumaPort.icns", resources / "LumaPort.icns")
     (contents / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleName": "LumaPort", "CFBundleExecutable": "LumaPort",
         "CFBundlePackageType": "APPL", "CFBundleIdentifier": "app.lumaport.desktop",

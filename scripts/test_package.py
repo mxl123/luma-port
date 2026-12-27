@@ -63,5 +63,54 @@ class ReleaseBinaryTests(unittest.TestCase):
                 windows_executable(self.path)
 
 
+class IconTests(unittest.TestCase):
+    brand = Path(__file__).resolve().parents[1] / "assets/brand"
+
+    def png_size(self, data):
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        w, h = struct.unpack_from(">II", data, 16)
+        self.assertEqual(w, h)
+        return w
+
+    def test_windows_taskbar_dpi_and_explorer(self):
+        raw = (self.brand / "LumaPort.ico").read_bytes()
+        reserved, kind, count = struct.unpack_from("<HHH", raw)
+        self.assertEqual((reserved, kind), (0, 1))
+        sizes = set()
+        end = 6 + 16 * count
+        for i in range(count):
+            w, h, planes, bpp, size, offset = struct.unpack_from("<BBxxHHII", raw, 6 + i * 16)
+            self.assertEqual((w, planes, bpp, offset), (h, 1, 32, end))
+            w = w or 256
+            sizes.add(w)
+            end = offset + size
+            payload = raw[offset:end]
+            if payload.startswith(b"\x89PNG"):
+                self.assertEqual(self.png_size(payload), w)
+                if w == 256:
+                    self.assertEqual(payload, (self.brand / "icon.png").read_bytes())
+            else:
+                self.assertEqual(struct.unpack_from("<III", payload), (40, w, w * 2))
+                self.assertEqual(size, 40 + 4 * w * (w + (w + 31) // 32))
+                self.assertTrue(any(payload[43:40 + 4 * w * w:4]))
+        self.assertEqual(sizes, {16, 20, 24, 32, 40, 48, 64, 96, 128, 256})
+        self.assertEqual(end, len(raw))
+
+    def test_mac_icon_and_retina_sizes(self):
+        raw = (self.brand / "LumaPort.icns").read_bytes()
+        self.assertEqual(struct.unpack_from(">4sI", raw), (b"icns", len(raw)))
+        offset, images = 8, {}
+        while offset < len(raw):
+            tag, size = struct.unpack_from(">4sI", raw, offset)
+            self.assertGreater(size, 8)
+            self.assertNotIn(tag, images)
+            images[tag] = self.png_size(raw[offset + 8:offset + size])
+            offset += size
+        self.assertEqual(len(raw), offset)
+        self.assertEqual(set(images.values()), {16, 32, 64, 128, 256, 512, 1024})
+        for tag, w in [(b"ic11", 32), (b"ic12", 64), (b"ic13", 256), (b"ic14", 512), (b"ic10", 1024)]:
+            self.assertEqual(images[tag], w)
+
+
 if __name__ == "__main__":
     unittest.main()

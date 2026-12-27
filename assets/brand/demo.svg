@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="430" height="932" viewBox="0 0 430 932">
+  <title>Ember, synthetic input for desktop layout tests</title>
+  <defs>
+    <linearGradient id="base" x1=".8" y1="0" x2=".28" y2="1">
+      <stop stop-color="#ead2ad"/><stop offset=".28" stop-color="#eed8bd"/>
+      <stop offset=".62" stop-color="#ab7e56"/><stop offset="1" stop-color="#56291f"/>
+    </linearGradient>
+    <linearGradient id="dawn" x1=".9" y1=".48" x2=".1" y2=".31">
+      <stop stop-color="#411a18"/><stop offset=".4" stop-color="#b54525"/><stop offset=".68" stop-color="#ff8247"/><stop offset=".92" stop-color="#f9b687"/><stop offset="1" stop-color="#ffdfbb"/>
+    </linearGradient>
+    <radialGradient id="copper" cx=".31" cy=".47" r=".51">
+      <stop stop-color="#3a1516"/><stop offset=".4" stop-color="#762720"/><stop offset=".74" stop-color="#ef5426"/><stop offset=".93" stop-color="#ff9452"/><stop offset=".99" stop-color="#ffe2bb"/>
+    </radialGradient>
+    <linearGradient id="onyx" x1="0" y1=".5" x2="1" y2=".72">
+      <stop stop-color="#08090d"/><stop offset=".35" stop-color="#231f25"/>
+      <stop offset=".65" stop-color="#100f14"/><stop offset=".83" stop-color="#3b3031"/><stop offset=".95" stop-color="#9f7363"/><stop offset="1" stop-color="#fff5e5"/>
+    </linearGradient>
+    <linearGradient id="flare" x1=".7" y1=".09" x2=".39" y2=".8">
+      <stop stop-color="#fff5e1"/><stop offset=".1" stop-color="#fcba8e"/>
+      <stop offset=".26" stop-color="#f86932"/><stop offset=".44" stop-color="#b83016"/>
+      <stop offset=".72" stop-color="#260f15"/><stop offset=".95" stop-color="#08080c"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1=".19" y1=".09" x2=".62" y2=".9">
+      <stop stop-color="#fff0c5"/><stop offset=".27" stop-color="#ff9a5f"/><stop offset=".54" stop-color="#ff4f17"/>
+      <stop offset=".8" stop-color="#bb2711"/><stop offset="1" stop-color="#431d1c"/>
+    </linearGradient>
+    <linearGradient id="ink" x1=".08" y1="0" x2=".8" y2=".74">
+      <stop stop-color="#08090c"/><stop offset=".4" stop-color="#101119"/><stop offset=".57" stop-color="#251d21"/>
+      <stop offset=".87" stop-color="#4f3535"/><stop offset="1" stop-color="#120e14"/>
+    </linearGradient>
+    <filter id="light" x="-40%" width="180%" y="-40%" height="180%"><feGaussianBlur stdDeviation="24"/></filter>
+    <clipPath id="mask"><rect width="430" height="932" rx="54"/></clipPath>
+  </defs>
+  <rect width="430" height="932" fill="#101115"/>
+  <g clip-path="url(#mask)">
+    <rect width="430" height="932" fill="url(#base)"/>
+    <path d="M30-40C404 112 542 276 209 463L-87 590V-40" fill="#381521" opacity=".72" filter="url(#light)"/>
+    <path d="M-30-50H20C294 71 517 240 155 457L-37 556Z" fill="url(#dawn)"/>
+    <path d="M-10-10C323 118 499 245 153 454L-40 557Z" fill="url(#copper)"/>
+    <path d="M-40-25C161 64 332 244 124 410L-45 535Z" fill="url(#onyx)"/>
+    <path d="M-30 82C268 220 164 362 65 461L-10 497Z" fill="#09090d" opacity=".86" filter="url(#light)"/>
+    <path d="M520 130C278 413 159 383 25 549S-140 1000 51 1054L560 987Z" fill="#2c0d0a" opacity=".9" filter="url(#light)"/>
+    <path d="M471 112C395 374 24 387-31 603V1047H457Z" fill="url(#flare)" stroke="#ffd69f" stroke-width="1.2"/>
+    <path d="M482 227C465 458 45 495 18 770C5 908 79 1038 381 1058H485Z" fill="#1c0d0c" opacity=".92" filter="url(#light)"/>
+    <path d="M471 228C472 515 70 502 75 770C76 887 234 1032 385 1041L470 1035Z" fill="url(#ribbon)" stroke="#ecad76" stroke-width="1.1"/>
+    <path d="M478 259C493 501 64 557 145 798C174 884 319 964 417 975L470 1035Z" fill="url(#ink)"/>
+    <path d="M526 418C147 604 106 834 514 923Z" fill="#08090e" opacity=".96" filter="url(#light)"/>
+    <path d="M486 512C363 620 203 732 473 911Z" fill="url(#onyx)"/>
+  </g>
+</svg>

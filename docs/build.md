@@ -42,6 +42,10 @@ cargo test --manifest-path vendor/tapveo/Cargo.toml --workspace
 
 [性能测试](performance.md)列出模拟 ESP、持续解码、并发截图和可选的窗口回放方法。发行包内的 `scripts/check_live.py` 只读检查本机 MCP，使用 `--seconds 30 --require-stream` 可检查持续投屏。
 
+### 维护图标与配对图
+
+常规编译直接读取 `assets/brand` 里已提交的 PNG、ICO 和 ICNS。编辑 `mark.svg` 或 `handset.svg` 后，在独立的临时工具目录安装 `@resvg/resvg-js@2.6.2`，把 `NODE_PATH` 指向该目录的 `node_modules`，回到源码根目录运行 `node scripts/render_brand.cjs`。复核生成的 PNG、Windows 任务栏小图标和 Mac 高分屏图标，一起提交资源。这个过程只用于维护原画，应用不依赖 Node.js。
+
 ## Windows x64
 
 安装 Visual Studio 的 C++ 桌面开发工具和 Windows SDK，使用 Rust MSVC 工具链。也可使用 `stable-x86_64-pc-windows-gnu` 与 MSYS2 MINGW64，确保同一前缀下的 `g++`、`ar`、`windres` 在 PATH。GNU 构建脚本优先使用静态的 C++ 和 winpthread 库。Windows 构建会编译 `src/receiver/mf.cpp`，需要包含 Media Foundation 头文件和导入库的工具链。0.1.1 的真机测试使用 GNU 工具链和 Media Foundation，编译前设置了 `OPENH264_NO_ASM=1`，仅影响备用解码器。
