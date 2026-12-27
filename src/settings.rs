@@ -96,7 +96,8 @@ impl Settings {
             s.save(dir)?;
             return Ok(s);
         }
-        let s: Self = serde_json::from_slice(&fs::read(path)?).context("无法读取 settings.json")?;
+        let mut s: Self =
+            serde_json::from_slice(&fs::read(path)?).context("无法读取 settings.json")?;
         ensure!(
             s.mcp_key.len() == 32
                 && s.mcp_key.bytes().all(|b| b.is_ascii_hexdigit())
@@ -107,6 +108,7 @@ impl Settings {
                 && (s.size.0..=4096).contains(&s.size.1),
             "settings.json 配置错误"
         );
+        s.pointer.scroll_percent = s.pointer.scroll_percent.clamp(50, 200);
         Ok(s)
     }
 
@@ -285,6 +287,10 @@ mod tests {
         assert_eq!(saved.quality, QualityMode::Smooth);
         assert_eq!(saved.pointer.scroll_factor(), -1.5);
         assert!(saved.pointer.guides);
+        let mut out_of_range = saved.clone();
+        out_of_range.pointer.scroll_percent = 250;
+        out_of_range.save(&dir)?;
+        assert_eq!(Settings::load(&dir)?.pointer.scroll_percent, 200);
         assert_eq!(saved.pin, created.pin);
         assert_eq!(saved.mcp_key, created.mcp_key);
         #[cfg(unix)]

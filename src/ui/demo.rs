@@ -54,7 +54,10 @@ impl Desktop {
     // Save frames produced by the real renderer. No desktop capture is needed.
     fn movie(&mut self, ctx: &Context, folder: &std::path::Path) {
         const FRAMES: usize = 315;
-        if ctx.will_discard() {
+        // Windows may finish its first swap-chain resize after the first
+        // render. Keep the demo clock at zero until the viewport settles.
+        if ctx.will_discard() || ctx.cumulative_frame_nr() < 3 {
+            ctx.request_repaint();
             return;
         }
         let done = ctx.input(|i| {

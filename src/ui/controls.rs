@@ -104,7 +104,7 @@ impl Desktop {
         let ready = self.can_input();
         let live = self.hub.video.latest().is_ok();
         let idle = self.task.is_none();
-        if self.hub.control.paused() {
+        if self.hub.control.paused() && !live {
             note(ui, "操控已暂停，点「恢复操控」继续。");
         }
         if compact && self.board.pointer_open && ui.button("返回操控").clicked() {
