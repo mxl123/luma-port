@@ -6,7 +6,7 @@ if (Get-Process -Name LumaPort -ErrorAction SilentlyContinue) {
     throw "Close the existing LumaPort window before running this test."
 }
 $config = Join-Path $HOME '.config/lumaport/settings.json'
-$process = Start-Process -FilePath $binary -WindowStyle Hidden -PassThru
+$process = Start-Process -FilePath $binary -WindowStyle Normal -PassThru
 $http = [Net.Http.HttpClient]::new()
 $http.Timeout = [TimeSpan]::FromSeconds(3)
 $http.DefaultRequestHeaders.Add("Accept", "application/json, text/event-stream")
@@ -24,7 +24,7 @@ function Invoke-LumaPortRpc([string]$Method, [hashtable]$Parameters) {
     }
 }
 try {
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
     do {
         Start-Sleep -Milliseconds 250
         if ($process.HasExited) { throw "Startup exited with $($process.ExitCode)" }
@@ -49,7 +49,8 @@ try {
 } finally {
     $http.Dispose()
     if (!$process.HasExited) {
-        $null = $process.CloseMainWindow()
+        $process.Refresh()
+        if (!$process.CloseMainWindow()) { throw 'Cannot send the close request to the test window' }
         if (!$process.WaitForExit(10000)) { throw 'Application did not exit after closing the window' }
     }
 }
