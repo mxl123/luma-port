@@ -12,7 +12,7 @@
   <a href="README.md">中文</a> ·
   <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">Automated builds</a> ·
   <a href="docs/build.md">Build and package</a> ·
-  <a href="docs/mcp.md">17 MCP tools</a> ·
+  <a href="docs/mcp.md">18 MCP tools</a> ·
   <a href="docs/receiver.md">Troubleshooting</a> ·
   <a href="LICENSE">GPL-3.0-only</a>
 </p>
@@ -28,6 +28,15 @@
 
 The desktop interface and detailed guides are in Chinese. Key controls are shown below with their on-screen labels.
 
+## Open the app
+
+| Computer | ZIP suffix | Open after extraction |
+| --- | --- | --- |
+| macOS 12 or later | `macOS-universal` for either processor, or choose `Apple-Silicon-arm64` or `Intel-x86_64` | `LumaPort.app` |
+| Windows 10 / 11 x64 | `Windows-x64` | `LumaPort.exe` |
+
+Quit any previous version and extract the archive. The app runs without development tools. Test builds may lack a publisher signature or Apple notarization. Verify the source and checksum before opening. You can keep using Tapveo v0.4.1 on the board. [Connect your iPhone](#connect-your-iphone) to get started. To investigate lag, open Device → Connection Diagnostics (设备 → 连接诊断).
+
 ## How it works
 
 | Feature | Data flow |
@@ -39,33 +48,18 @@ The desktop interface and detailed guides are in Chinese. Key controls are shown
 
 Mirroring is video only. You can preview landscape video, but coordinate-based input requires portrait orientation. AirPlay mirroring is experimental. Some iPhones need compatibility mode.
 
-## Run from source
-
-Install Rust 1.95+, Python 3.9+ and a C++ toolchain. On Windows x64, install Visual Studio’s **Desktop development with C++** workload and the Windows SDK. On macOS 12+, install the Xcode Command Line Tools and use `python3` in place of `python`.
-
-```sh
-git clone https://github.com/mxl123/luma-port.git
-cd luma-port
-python scripts/fetch_firmware.py
-cargo build --release --locked
-```
-
-The firmware script downloads [Tapveo v0.4.1](https://github.com/tapveo/core/releases/tag/v0.4.1) and verifies the file size and SHA-256 checksum. You can leave the board disconnected during the build. Run `target/release/lumaport.exe` on Windows or `./target/release/lumaport` on macOS. The app runs without Python, Node.js or a separate MCP process.
-
-For a prebuilt app, choose `Apple-Silicon-arm64` for an M-series Mac, `Intel-x86_64` for an Intel Mac or `Windows-x64` for Windows. Unzip the download and open `LumaPort.app` or `LumaPort.exe`. Builds may lack a publisher signature or Apple notarization. The [build guide](docs/build.md) covers offline firmware setup, packaging and tests.
-
 ## Connect your iPhone
 
-1. **Mirror the screen.** Connect the computer and iPhone to the same trusted local network. In Control Center on the iPhone, open Screen Mirroring (屏幕镜像) and select **LumaPort**. If prompted for a PIN, click Show PIN (显示配对码) in the lower-left corner of the desktop window.
+1. **Mirror the screen.** Connect the computer and iPhone to the same trusted local network. In Control Center on the iPhone, open Screen Mirroring (屏幕镜像) and select **LumaPort**. If prompted for a PIN, click Show PIN (显示配对码) in the center of the desktop window.
 2. **Connect the board.** Use a **Seeed Studio XIAO ESP32-S3** running Tapveo v0.4.1. Connect it to the computer with a USB data cable, then pair `iphone-mcp-XXXX` in the iPhone’s Bluetooth settings. For a blank board, follow the [firmware installation guide](docs/board.md) first.
-3. **Calibrate the pointer.** Enable AssistiveTouch (辅助触控) on the iPhone, set the pointer color to red and keep the phone upright. In Mirroring Controls (投屏控制), select the serial port, check the portrait coordinate dimensions and click Connect ESP32 (连接 ESP32). Verify that the mirrored phone is the one paired over Bluetooth. Open a screen where stray clicks are harmless, then click Calibrate Pointer (标定指针).
-4. **Try the preview.** Click, press and hold, or drag. Visual Correction (视觉校正) is the default. For repeated taps on large buttons, try Fast Estimate (快速估算). If the pointer drifts, click Reset Pointer (指针归零). See [pointer tracking and calibration](docs/control.md).
+3. **Calibrate the pointer.** Enable AssistiveTouch (辅助触控) on the iPhone, set the pointer color to red and keep the phone upright. Check that the mirrored phone is the one paired over Bluetooth. On a harmless test screen, select the serial port in Controls (操控) and click Connect Board (连接控制板). The first portrait session attempts calibration automatically. Check the portrait dimensions and use Calibrate Pointer (校准指针) to retry.
+4. **Try the preview.** Click, press and hold, drag or scroll. Press Esc to pause input. Visual Correction (视觉校正) is the default. For repeated taps on low-risk, large buttons after calibration, try Fast Estimate (快速估算). If the pointer drifts, click Reset Pointer (指针归零). See [pointer tracking and calibration](docs/control.md).
 
 > **Still unable to connect after entering the PIN?** Click Compatibility Mode (兼容投屏) on the computer and select **LumaPort Link** on the iPhone. This allows devices on the same network to start mirroring without a PIN. Check the preview before clicking Confirm Session (确认本次投屏). MCP screenshots and input stay blocked until you approve each new session. Restarting the app restores PIN mode. [Troubleshoot mirroring](docs/receiver.md)
 
 ## Connect an AI client
 
-Open MCP Access (MCP 接入) and copy the full URL, JSON configuration or Codex TOML. Use a client that supports **Streamable HTTP** on the same computer. The server listens only on `127.0.0.1` and uses port `17861` by default.
+Open the MCP tab and copy the full URL, JSON configuration or Codex TOML. Use a client that supports **Streamable HTTP** on the same computer. The server listens only on `127.0.0.1` and uses port `17861` by default.
 
 ```json
 {
@@ -97,7 +91,13 @@ When you know where the result will appear, ask `tap` to watch that region. Thes
 
 The region uses the phone’s mapped coordinates in the order `[left, top, width, height]`. Calculate the values from your own screenshot. Check the returned image to verify the result. If the request times out, inspect the screen before trying again to avoid a duplicate tap. [Tool reference and coordinate mapping](docs/mcp.md)
 
-## Latency from tap to screenshot
+## Performance in 0.2.0
+
+Use Low Latency (低延迟) in Controls, then reconnect mirroring to request a 1080-pixel long edge at up to 60 fps. Device → Connection Diagnostics (设备 → 连接诊断) reports decode, preview submission and board response times. The desktop estimate setting only applies to manual gestures. Enabling `tap(fast=true)` requires separate consent in the MCP tab for this session.
+
+See [benchmarks and limits](docs/performance.md) and the [device acceptance checklist](docs/production.md). The measurements below belong to the previous release.
+
+## Historical results with 0.1.1
 
 On Windows x64, we connected the ESP32 over USB serial and used Bluetooth HID to alternate between **8** and **Clear** in Calculator on a real iPhone. We timed each request from the moment the MCP client sent `tap` until it received the complete response, including the JPEG. We checked the number display in every screenshot against the expected result.
 
@@ -114,6 +114,19 @@ These measurements cover consecutive taps on one device with LumaPort 0.1.1 over
 - **Treat the full MCP URL as a credential.** Any local program with the URL can read the mirrored screen. Once the board is connected, it can also send input. Keep secrets out of shared configurations, logs and screenshots. AI clients may send images to their model providers.
 - Pause Control (暂停操控) blocks new input from all clients. Commands already sent to the firmware may finish. Screenshots remain available while paused, so stop mirroring before handling sensitive information. Closing the window stops the local server.
 - The app stores the MCP secret, pairing PIN and board connection key in `.config/lumaport/settings.json` under your home directory without additional encryption. Wi-Fi commands travel in plaintext after authentication. Use trusted networks and control only devices you have permission to operate.
+
+## Run from source
+
+Install Rust 1.95+, Python 3.9+, CMake and a C/C++ toolchain. On Windows x64, install Visual Studio’s **Desktop development with C++** workload and the Windows SDK. On macOS 12+, install the Xcode Command Line Tools and use `python3` in place of `python`.
+
+```sh
+git clone https://github.com/mxl123/luma-port.git
+cd luma-port
+python scripts/fetch_firmware.py
+cargo build --release --locked
+```
+
+The firmware script downloads [Tapveo v0.4.1](https://github.com/tapveo/core/releases/tag/v0.4.1) and verifies the file size and SHA-256 checksum. You can leave the board disconnected during the build. Run `target/release/lumaport.exe` on Windows or `./target/release/lumaport` on macOS. The app runs without Python, Node.js or a separate MCP process.
 
 ## Contributing
 

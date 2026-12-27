@@ -274,6 +274,12 @@ fn stream_change_and_stale_frames_are_rejected_before_press() -> Result<()> {
     );
     guard.begin_frames(true, Screen::default())?;
     assert!(guard.before_send("click left 45").is_err());
+    // A fast estimate is also tied to a live mirror. A slow movement
+    // or lost sender can age the image between admission and the press.
+    guard.begin_frames(false, Screen::default())?;
+    assert!(guard.before_send("click left 45").is_err());
+    assert!(guard.before_send("press left").is_err());
+    assert!(guard.before_send("release left").is_ok());
     generation.store(2, SeqCst);
     assert!(frames::source(guard.clone()).latest().is_err());
     assert!(guard.before_send("press left").is_err());
@@ -363,8 +369,10 @@ fn snapped_ios_pointer_outline_is_detected_and_solid_red_icons_ignored() {
         }
     }
     let map = iphone_mcp_vision::ScreenMap::detect(&img, 430.0, 932.0);
-    let mut ring = iphone_mcp_vision::RingColor::default();
-    ring.size_tol = 0.70;
+    let ring = iphone_mcp_vision::RingColor {
+        size_tol: 0.70,
+        ..Default::default()
+    };
     let hits = ring.find_all(&img, &map, &[]);
     assert_eq!(hits.len(), 1);
     let (cx, cy) = map.px_to_pt(hits[0].x_px, hits[0].y_px);
@@ -435,9 +443,11 @@ fn circular_pointer_ignores_hollow_red_square_app_icons_and_tiny_folder_icons() 
     }
 
     let map = iphone_mcp_vision::ScreenMap::detect(&img, 402.0, 874.0);
-    let mut ring = iphone_mcp_vision::RingColor::default();
-    ring.outer_diameter_pt = 36.0;
-    ring.size_tol = 0.50;
+    let ring = iphone_mcp_vision::RingColor {
+        outer_diameter_pt: 36.0,
+        size_tol: 0.50,
+        ..Default::default()
+    };
     let hits = ring.find_all(&img, &map, &[]);
     assert_eq!(
         hits.len(),
@@ -446,4 +456,349 @@ fn circular_pointer_ignores_hollow_red_square_app_icons_and_tiny_folder_icons() 
     );
     let (cx, cy) = map.px_to_pt(hits[0].x_px, hits[0].y_px);
     assert!((cx - 61.0).abs() < 2.0 && (cy - 375.0).abs() < 2.0);
+}
+
+/// End-to-end controller, gain curve and detector. The synthetic 60 Hz camera
+/// reports HID motion 83 ms later. The board acknowledges each move in 15 ms
+/// and each click after 45 ms. Report misses as well as elapsed time.
+#[test]
+#[ignore = "run with --release --ignored --nocapture"]
+fn pointer_benchmark() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    *rig.position.lock().unwrap() = (100, 200);
+    let start = Instant::now();
+    let origin = SystemTime::now();
+    let log = Arc::new(Mutex::new(vec![(Duration::ZERO, (100, 200))]));
+    let frames = log.clone();
+    let c = Control::new(f.dir(), move || {
+        let seq = (start.elapsed().as_micros() / 16_667) as u64;
+        let at = Duration::from_micros(seq * 16_667);
+        let (_, (x, y)) = frames
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .copied()
+            .find(|&(ts, _)| ts <= at)
+            .unwrap();
+        Ok((ring(x, y), origin + at, seq, 1))
+    });
+    profile::save(
+        &f.dir(),
+        &MotionConfig {
+            calibrated: true,
+            ..Default::default()
+        },
+    )?;
+    let phone = rig.clone();
+    rig.connect(&c, move |line| {
+        if let Some(delta) = line.strip_prefix("move ") {
+            let (dx, dy) = delta.split_once(' ').unwrap();
+            let (x, y) = *phone.position.lock().unwrap();
+            log.lock().unwrap().push((
+                start.elapsed() + Duration::from_millis(83),
+                (
+                    x + dx.parse::<i32>().unwrap(),
+                    y + dy.parse::<i32>().unwrap(),
+                ),
+            ));
+            std::thread::sleep(Duration::from_millis(15));
+        } else if line.starts_with("click ") {
+            std::thread::sleep(Duration::from_millis(45));
+        }
+    })?;
+    for fast in [false, true] {
+        c.set_fast(fast)?;
+        let mut samples = vec![];
+        let mut hits = 0;
+        for i in 0..20 {
+            let (x, y) = if i % 2 == 0 { (232, 422) } else { (118, 312) };
+            let at = Instant::now();
+            let result = c.call("tap", &json!({"x":x,"y":y}))?;
+            samples.push(at.elapsed().as_micros());
+            if i == 1 {
+                println!("fast={fast}, timing={}", result["timing"]);
+            }
+            let (a, b) = *rig.position.lock().unwrap();
+            hits += usize::from((a - x).abs() <= 3 && (b - y).abs() <= 3);
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        samples.sort_unstable();
+        println!(
+            "simulated 60 Hz, fast={fast}, hits={hits}/20, p50={} µs, p95={} µs",
+            samples[9], samples[18]
+        );
+        assert_eq!(hits, 20);
+    }
+    assert_eq!(rig.count("click left"), 40);
+    Ok(())
+}
+
+#[test]
+fn only_a_recently_confirmed_repeat_avoids_an_extra_excursion() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    *rig.position.lock().unwrap() = (150, 300);
+    let phone = rig.clone();
+    let start = SystemTime::now();
+    let c = Control::new(f.dir(), move || {
+        let (x, y) = *phone.position.lock().unwrap();
+        let seq = start.elapsed().unwrap().as_millis() as u64 / 16;
+        Ok((ring(x, y), start + Duration::from_millis(seq * 16), seq, 1))
+    });
+    rig.connect(&c, |_| {})?;
+    let args = json!({"x":150,"y":300});
+    let first = c.call("tap", &args)?;
+    assert_ne!(first["timing"]["probe"], "skipped_confident");
+    let moves = rig.count("move ");
+    assert!(moves >= 2);
+    let again = c.call("tap", &args)?;
+    assert_eq!(again["timing"]["probe"], "skipped_confident");
+    assert_eq!(rig.count("move "), moves);
+    c.set_paused(true);
+    c.set_paused(false);
+    c.call("tap", &args)?;
+    assert!(rig.count("move ") > moves);
+    assert_eq!(rig.count("click left"), 3);
+    Ok(())
+}
+
+#[test]
+fn interrupted_visual_lock_returns_immediately_and_cannot_click() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    let reads = Arc::new(AtomicU64::new(0));
+    let source = reads.clone();
+    let c = Control::new(f.dir(), move || {
+        let n = source.fetch_add(1, SeqCst);
+        if n > 1 {
+            bail!("stream lost")
+        }
+        Ok((ring(150, 300), SystemTime::now(), n, 1))
+    });
+    rig.connect(&c, |_| {})?;
+    let err = c.call("tap", &json!({"x":200,"y":400})).unwrap_err();
+    assert!(format!("{err:#}").contains("stream lost"));
+    assert_eq!(reads.load(SeqCst), 3);
+    assert_eq!(rig.count("click"), 0);
+    Ok(())
+}
+
+fn gesture_fixture(f: &Fixture) -> (Control, Rig, Arc<AtomicU64>) {
+    let stream = Arc::new(AtomicU64::new(1));
+    let epoch = stream.clone();
+    let image = ring(120, 300);
+    let c = Control::new(f.dir(), move || {
+        Ok((image.clone(), SystemTime::now(), 1, epoch.load(SeqCst)))
+    });
+    (c, Rig::default(), stream)
+}
+
+fn gesture(c: &Control, fast: bool) -> Arc<Gesture> {
+    c.begin_gesture(
+        iphone_mcp_motion::Point::new(120., 300.),
+        1,
+        (430, 932),
+        (430, 932),
+        fast,
+    )
+}
+
+#[test]
+fn gesture_cancellation_stream_and_pause_all_lift_a_pressed_button() -> Result<()> {
+    use iphone_mcp_motion::Point;
+    for reason in 0..3 {
+        let f = Fixture::new();
+        let (c, rig, epoch) = gesture_fixture(&f);
+        c.set_fast(true)?;
+        let current = Arc::new(Mutex::new(None::<Arc<Gesture>>));
+        let handle = current.clone();
+        let ctrl = c.clone();
+        rig.connect(&c, move |line| {
+            if line == "press left" {
+                match reason {
+                    0 => handle.lock().unwrap().as_ref().unwrap().cancel(),
+                    1 => {
+                        epoch.fetch_add(1, SeqCst);
+                    }
+                    _ => {
+                        ctrl.set_paused(true);
+                        ctrl.set_paused(false);
+                    }
+                }
+            }
+        })?;
+        let g = gesture(&c, false);
+        *current.lock().unwrap() = Some(g.clone());
+        g.update(Point::new(250., 410.), false);
+        assert!(c.run_gesture(g).is_err());
+        let commands = rig.lines.lock().unwrap();
+        let down = commands
+            .iter()
+            .position(|line| line == "press left")
+            .unwrap();
+        assert_eq!(&commands[down + 1..], ["release left"]);
+        drop(commands);
+        c.disconnect()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn drag_coalesces_a_blocked_burst_and_never_converts_a_cancelled_drag_to_click() -> Result<()> {
+    use iphone_mcp_motion::Point;
+    let f = Fixture::new();
+    let (c, rig, _) = gesture_fixture(&f);
+    c.set_fast(true)?;
+    let current = Arc::new(Mutex::new(None::<Arc<Gesture>>));
+    let handle = current.clone();
+    rig.connect(&c, move |line| {
+        if line == "press left" {
+            let g = handle.lock().unwrap().as_ref().unwrap().clone();
+            for i in 0..1000 {
+                g.update(Point::new(120., 350. + (i % 100) as f64), false);
+            }
+            g.update(Point::new(120., 480.), true);
+        }
+    })?;
+    let g = gesture(&c, false);
+    *current.lock().unwrap() = Some(g.clone());
+    g.update(Point::new(120., 330.), false);
+    c.run_gesture(g)?;
+    let commands = rig.lines.lock().unwrap();
+    let down = commands
+        .iter()
+        .position(|line| line == "press left")
+        .unwrap();
+    assert!(
+        commands[down + 1..]
+            .iter()
+            .filter(|line| line.starts_with("move "))
+            .count()
+            <= 2
+    );
+    assert_eq!(commands.last().unwrap(), "release left");
+    drop(commands);
+    let g = gesture(&c, false);
+    g.update(Point::new(120., 350.), false);
+    g.update(Point::new(120., 300.), true);
+    assert!(c.run_gesture(g).is_err());
+    assert_eq!(rig.count("click"), 0);
+    Ok(())
+}
+
+#[test]
+fn calibrated_preview_estimates_do_not_leak_to_mcp() -> Result<()> {
+    use iphone_mcp_motion::Point;
+    let f = Fixture::new();
+    let (c, rig, _) = gesture_fixture(&f);
+    rig.connect(&c, |_| {})?;
+    let g = gesture(&c, true);
+    g.update(Point::new(120., 300.), true);
+    assert!(c.run_gesture(g).is_err());
+    assert_eq!(rig.count("click"), 0);
+    c.disconnect()?;
+    profile::save(
+        &f.dir(),
+        &MotionConfig {
+            calibrated: true,
+            ..Default::default()
+        },
+    )?;
+    rig.connect(&c, |_| {})?;
+    let g = gesture(&c, true);
+    g.update(Point::new(120., 300.), true);
+    c.run_gesture(g)?;
+    assert_eq!(rig.count("click"), 1);
+    assert_eq!(c.call("status", &json!({}))?["fast"], false);
+    let old = c.input_epoch();
+    c.set_screen_size(390, 844)?;
+    assert_eq!(c.size(), (390, 844));
+    assert!(c.call_at("key", &json!({"combo":"enter"}), old).is_err());
+    assert_eq!(rig.count("key "), 0);
+    Ok(())
+}
+
+#[test]
+fn lost_link_cannot_silently_reopen_or_replay_input() -> Result<()> {
+    let f = Fixture::new();
+    let control = f.controller();
+    let opened = Arc::new(AtomicU64::new(0));
+    let links = opened.clone();
+    control.connect_with(
+        || {
+            Ok(Client::new(move || {
+                links.fetch_add(1, SeqCst);
+                let mut board = MockTransport::new(|_| vec!["ok route=ble ble=secured".into()]);
+                board.fail_after_sends = Some(2);
+                Ok(Box::new(board))
+            }))
+        },
+        430,
+        932,
+    )?;
+    let epoch = control.input_epoch();
+    assert!(control.call("status", &json!({})).is_err());
+    assert!(control.take_link_loss());
+    assert!(!control.take_link_loss());
+    assert_ne!(control.input_epoch(), epoch);
+    assert!(control.call("key", &json!({"combo":"escape"})).is_err());
+    assert_eq!(opened.load(SeqCst), 1);
+    let board = Rig::default();
+    board.connect(&control, |_| {})?;
+    assert!(control
+        .call_at("key", &json!({"combo":"escape"}), epoch)
+        .is_err());
+    assert_eq!(board.count("key "), 0);
+    Ok(())
+}
+
+#[test]
+fn calibrated_linear_diagonal_takes_one_move_without_bypassing_target_checks() -> Result<()> {
+    let f = Fixture::new();
+    let c = f.controller();
+    let board = Rig::default();
+    profile::save(
+        &f.dir(),
+        &MotionConfig {
+            calibrated: true,
+            ..Default::default()
+        },
+    )?;
+    c.set_fast(true)?;
+    board.connect(&c, |_| {})?;
+    c.call("move_to", &json!({"x":100,"y":320}))?;
+    let before = board.count("move ");
+    c.call("tap", &json!({"x":204,"y":424}))?;
+    assert_eq!(board.count("move ") - before, 1);
+    assert_eq!(board.count("click "), 1);
+    assert!(c.call("tap", &json!({"x":-20,"y":405})).is_err());
+    assert_eq!(board.count("click "), 1);
+    Ok(())
+}
+
+#[test]
+fn typing_progress_counts_unescaped_characters_and_stops_after_pause() -> Result<()> {
+    let fixture = Fixture::new();
+    let ctrl = fixture.controller();
+    let board = Rig::default();
+    board.connect(&ctrl, |_| {})?;
+    let mut offsets = vec![];
+    ctrl.type_with_progress("ab\\cd efghi", ctrl.input_epoch(), |offset| {
+        offsets.push(offset)
+    })?;
+    assert_eq!(offsets, [7, 11]);
+    assert_eq!(board.count("type ab\\\\cd e"), 1);
+    let count = board.count("type ");
+    let epoch = ctrl.input_epoch();
+    let stopped = ctrl.type_with_progress("12345678not_sent", epoch, |offset| {
+        assert_eq!(offset, 8);
+        ctrl.set_paused(true);
+    });
+    assert!(stopped.is_err());
+    assert_eq!(board.count("type "), count + 1);
+    assert_eq!(board.count("type not_sent"), 0);
+    assert!(!ctrl.timings.report(true).to_string().contains("12345678"));
+    Ok(())
 }

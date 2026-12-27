@@ -114,12 +114,16 @@ pub fn save(dir: &Path, motion: &MotionConfig) -> Result<()> {
         motion.screen.h.round() as u32,
     );
     ensure!(valid_size(w, h), "请设置有效的竖屏坐标尺寸（100–4096）");
-    config::save_motion(dir, motion).context("无法保存当前指针标定")?;
-    let pdir = profiles_dir(dir);
-    fs::create_dir_all(&pdir)?;
-    let path = profile_path(dir, w, h);
     let body = format!("# lumaport motion profile ({w}x{h})\n{}", motion.to_toml()?);
-    fs::write(path, body).context("无法保存分辨率标定档案")?;
+    // Load prefers this per-resolution file. Commit it before the legacy mirror.
+    crate::settings::atomic_write(
+        &profiles_dir(dir),
+        &format!("{w}x{h}.toml"),
+        body.as_bytes(),
+    )
+    .context("无法保存分辨率标定档案")?;
+    crate::settings::atomic_write(dir, "motion.toml", body.as_bytes())
+        .context("无法保存当前指针标定")?;
     Ok(())
 }
 
@@ -416,12 +420,13 @@ pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, Motio
         .ring
         .or(old_ring)
         .unwrap_or_else(|| {
-            let mut r = iphone_mcp_vision::RingColor::default();
             // Cover iOS AssistiveTouch pointer sizes (~18–54 pt) without swallowing
             // 13 pt folder mini-icons or 60–64 pt Home Screen app icons.
-            r.outer_diameter_pt = 36.0;
-            r.size_tol = 0.50;
-            r
+            iphone_mcp_vision::RingColor {
+                outer_diameter_pt: 36.0,
+                size_tol: 0.50,
+                ..Default::default()
+            }
         });
     ensure!(
         (8.0..=128.0).contains(&ring.outer_diameter_pt)
@@ -441,6 +446,7 @@ pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, Motio
     config.vision.stability.idle_ms = 120;
     config.vision.stability.timeout_ms = 900;
     config.vision.stability.absent_ms = 240;
+    config.tap.probe = iphone_mcp_motion::ProbePolicy::ConfirmedRepeat;
     config.tap.pre_click_ms = 0;
     config.tap.hold_ms = 45;
     config.tap.recovery = RecoveryPolicy::Local;

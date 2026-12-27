@@ -23,13 +23,36 @@ MAC_ARCHES = {
 }
 
 
+def release_binary(path):
+    blob = path.read_bytes()
+    if b"LUMAPORT_LAYOUT_TEST" in blob or b"LUMAPORT_TEST_REPLAY" in blob:
+        raise ValueError(f"Test fixtures in {path}. Rebuild with cargo build --release --locked")
+    return blob
+
+
+def windows_executable(path):
+    blob = release_binary(path)
+    # A PE32+ AMD64 GUI application. Reject a test console or the wrong target.
+    if blob[:2] != b"MZ" or len(blob) < 64:
+        raise ValueError(f"Missing Windows executable header in {path}")
+    pe = struct.unpack_from("<I", blob, 0x3c)[0]
+    if (pe + 94 > len(blob) or blob[pe:pe+4] != b"PE\0\0"
+            or struct.unpack_from("<H", blob, pe+4)[0] != 0x8664
+            or struct.unpack_from("<H", blob, pe+24)[0] != 0x20b
+            or struct.unpack_from("<H", blob, pe+92)[0] != 2):
+        raise ValueError(f"Expected a Windows x64 GUI executable in {path}")
+    return blob
+
+
 def mac_executable(inputs):
     """Validate the thin executables. Only combine them for a universal build."""
     # FAT_MAGIC, 32-bit offsets and 16 KiB alignment, just as for lipo -create.
     out = bytearray(8 + len(inputs) * 20)
     struct.pack_into(">II", out, 0, 0xcafebabe, len(inputs))
     for i, (arch, path) in enumerate(inputs.items()):
-        blob = path.read_bytes()
+        blob = release_binary(path)
+        if len(blob) < 32:
+            raise ValueError(f"Missing Mach-O header in {path}")
         magic, cpu, subtype, filetype = struct.unpack_from("<4I", blob)
         if (magic, cpu, filetype) != (0xfeedfacf, MAC_ARCHES[arch][0], 2):
             raise ValueError(f"Unexpected architecture or file type in {path}")
@@ -107,18 +130,20 @@ def main():
     with TemporaryDirectory(prefix="lumaport-") as tmp:
         root = Path(tmp)
         if args.platform == "windows":
-            shutil.copyfile(args.target / "release/lumaport.exe", root / "LumaPort.exe")
+            (root / "LumaPort.exe").write_bytes(windows_executable(args.target / "release/lumaport.exe"))
         else:
             mac_bundle(args.target, root, args.rcodesign, args.arch)
         shutil.copyfile(args.notices, root / "THIRD_PARTY.txt")
         for doc in (
-            "README.md", "README.en.md", "LICENSE", "THIRD_PARTY.md",
+            "README.md", "README.en.md", "LICENSE", "THIRD_PARTY.md", "Cargo.toml", "Cargo.lock",
+            "scripts/check_live.py", "scripts/notices.py", "scripts/fetch_firmware.py",
+            "scripts/subset_font.py",
             "firmware/LICENSE.tapveo-v0.4.1", "vendor/tapveo/LICENSE", "vendor/tapveo/NOTICE.md",
         ):
             (root / doc).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / doc, root / doc)
         for directory in ("docs", "licenses"):
-            shutil.copytree(ROOT / directory, root / directory)
+            shutil.copytree(ROOT / directory, root / directory, ignore=shutil.ignore_patterns(".*"))
         with zipfile.ZipFile(dest, "w", compresslevel=9) as z:
             for f in sorted(root.rglob("*")):
                 if f.is_file():

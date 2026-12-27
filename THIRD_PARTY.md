@@ -10,11 +10,11 @@ LumaPort 自有代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。�
 
 ## 投屏和解码
 
-LumaPort 使用随仓库本地修改并打包在 `vendor/shairplay` 中的 [shairplay 0.13.0](https://crates.io/crates/shairplay/0.13.0) 接收视频（补充了旧版屏幕镜像 `POST /pair-setup-pin` 配对码认证、设备型号上报及自适应显示分辨率配置）。上游声明为 `LGPL-3.0-or-later`，仓库附有 [LGPL 第 3 版原文](licenses/LGPL-3.0.txt)和 [GPL 第 3 版原文](LICENSE)。
+LumaPort 使用随仓库本地修改并打包在 `vendor/shairplay` 中的 [shairplay 0.13.0](https://crates.io/crates/shairplay/0.13.0) 接收视频（补充了旧版屏幕镜像 `POST /pair-setup-pin` 配对码认证、设备型号上报及自适应显示分辨率配置，0.2.0 将可选的型号绑定到对应视频连接并保留原有回调）。上游声明为 `LGPL-3.0-or-later`，仓库附有 [LGPL 第 3 版原文](licenses/LGPL-3.0.txt)和 [GPL 第 3 版原文](LICENSE)。
 
 上游在[视频组件来源说明](https://github.com/metaneutrons/shairplay-rust/blob/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2/docs/fairplay-provenance.md)中记录了早期版本与 GPL-3.0 项目 playfair 的关系，并说明重写后的实现仍存在来源方面的不确定性。此版本的 [Cargo 功能定义](https://github.com/metaneutrons/shairplay-rust/blob/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2/Cargo.toml)中，LumaPort 使用的 `video` 会启用 `fairplay`。即使关闭默认功能，保留 `video` 也会引入它。
 
-Windows 优先使用系统的 Media Foundation。Windows 备用解码器及 macOS 解码器使用 [openh264-rs](https://github.com/ralfbiedert/openh264-rs) 和 [Cisco OpenH264](https://github.com/cisco/openh264)。`openh264` 与 `openh264-sys2` 0.9.10 均声明为 BSD-2-Clause，后者随源码附有 Cisco 的 `upstream/LICENSE`。
+Windows 和 macOS 分别优先使用系统的 Media Foundation 与 VideoToolbox。两个平台的备用解码器使用 [openh264-rs](https://github.com/ralfbiedert/openh264-rs) 和 [Cisco OpenH264](https://github.com/cisco/openh264)。`openh264` 与 `openh264-sys2` 0.9.10 均声明为 BSD-2-Clause，后者随源码附有 Cisco 的 `upstream/LICENSE`。
 
 ## 其他主要依赖
 
@@ -24,7 +24,15 @@ Windows 优先使用系统的 Media Foundation。Windows 备用解码器及 macO
 | 固件刷写 | [espflash 4.7.0](https://crates.io/crates/espflash/4.7.0) | MIT OR Apache-2.0 |
 | 串口 | [serialport 4.10.1](https://crates.io/crates/serialport/4.10.1) | MPL-2.0 |
 | 媒体依赖 | [Symphonia 0.6.1](https://crates.io/crates/symphonia/0.6.1) 及相关编解码库 | MPL-2.0 |
+| Windows 图形后端 | [wgpu 27.0.1](https://crates.io/crates/wgpu/27.0.1) | MIT OR Apache-2.0 |
+| 色彩转换 | [yuv 0.8.23](https://crates.io/crates/yuv/0.8.23) | BSD-3-Clause OR Apache-2.0 |
+| 截图编码 | [turbojpeg 1.6.0](https://crates.io/crates/turbojpeg/1.6.0) 和 [turbojpeg-sys 1.2.0](https://crates.io/crates/turbojpeg-sys/1.2.0) | Rust 绑定为 Unlicense OR MIT，libjpeg-turbo 另附声明 |
+| 中文备用字体 | [Noto Sans SC](https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanssc) 的 LumaPort UI 子集 | [OFL-1.1](licenses/OFL-NotoSansSC.txt) |
 | 界面默认字体 | [epaint_default_fonts 0.33.3](https://crates.io/crates/epaint_default_fonts/0.33.3) | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 |
+
+This software is based in part on the work of the Independent JPEG Group.
+
+libjpeg-turbo 的 LICENSE.md 与 README.ijg 随发行包的 THIRD_PARTY.txt 提供。LumaPort UI 是由 [subset_font.py](scripts/subset_font.py) 提取、固定字重并改名的两个字体子集，来源提交为 `d50d12f162efc7bde4ce60f64b03949c56c9f317`。
 
 ## 从源码重新构建或替换投屏库
 
@@ -37,11 +45,10 @@ cargo build --release --locked
 
 已有原版镜像时，可将第一条命令换成 `python scripts/fetch_firmware.py --from-file <镜像路径>`。这一步只准备构建文件，不访问控制板。
 
-如需修改 shairplay 后重新链接桌面程序，可将[该版本源代码](https://github.com/metaneutrons/shairplay-rust/tree/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2)放在仓库的同级目录 `shairplay-rust`，保留兼容的版本号和功能定义。在 LumaPort 根目录的 `Cargo.toml` 末尾加入以下内容。
+源码中的 `vendor/shairplay` 是直接的路径依赖。可在副本中修改该目录重新编译，或者把它复制到同级目录 `shairplay-rust` 并在根目录 `Cargo.toml` 的 `[dependencies]` 中替换原有的 shairplay 行。使用[上游代码](https://github.com/metaneutrons/shairplay-rust/tree/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2)时，需保留或适配本地增加的显示配置与视频回调接口。
 
 ```toml
-[patch.crates-io]
-shairplay = { path = "../shairplay-rust" }
+shairplay = { path = "../shairplay-rust", features = ["video"] }
 ```
 
 在开发副本中更新锁文件，检查依赖树里的 shairplay 是否指向本地目录，再重新编译。

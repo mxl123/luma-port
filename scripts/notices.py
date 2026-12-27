@@ -60,6 +60,8 @@ def notices(package):
             files.add(path)
     if package.get("license_file"):
         files.add(root / package["license_file"])
+    if package["name"] == "turbojpeg-sys":
+        files.add(root / "libjpeg-turbo" / "README.ijg")
     if package["name"] == "shairplay":
         files.add(root / "docs" / "fairplay-provenance.md")
     return root, sorted(files)
@@ -89,6 +91,10 @@ def generate(targets, mingw):
             lines.append(f"  [{ref:03}] {path.relative_to(base).as_posix()}")
 
     attach(ROOT, [ROOT / "LICENSE"])
+    lines.extend(["", "This software is based in part on the work of the Independent JPEG Group.",
+                  "", "LumaPort UI | Noto Sans SC subset, OFL-1.1",
+                  "https://github.com/google/fonts/tree/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl/notosanssc"])
+    attach(ROOT, [ROOT / "licenses" / "OFL-NotoSansSC.txt"])
     lines.extend(["", "Tapveo Core | Host libraries"])
     attach(ROOT, [TAPVEO / "LICENSE", TAPVEO / "NOTICE.md"])
     lines.extend(["", "Tapveo Core | XIAO ESP32-S3 firmware",

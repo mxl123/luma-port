@@ -18,14 +18,14 @@ use std::{
 struct EncodeScratch {
     resizer: Resizer,
     pixels: Vec<u8>,
-    jpeg: Vec<u8>,
+    jpeg: Option<turbojpeg::Compressor>,
 }
 
 thread_local! {
     static ENCODE_SCRATCH: RefCell<EncodeScratch> = RefCell::new(EncodeScratch {
         resizer: Resizer::new(),
         pixels: Vec::new(),
-        jpeg: Vec::new(),
+        jpeg: None,
     });
 }
 use tokio::sync::watch;
@@ -66,6 +66,8 @@ pub struct Video {
 }
 #[derive(Default)]
 struct Clock {
+    stopped: bool,
+    dimensions: Option<Size>,
     confirm_each: bool,
     waiting: bool,
     preview: Packet,
@@ -81,6 +83,7 @@ struct Clock {
     fps: f32,
     bitrate_mbps: f32,
     health: NetworkHealth,
+    window_gap_ms: u32,
 }
 
 pub struct Frame {
@@ -92,7 +95,11 @@ pub struct Frame {
     pub fps: f32,
     pub bitrate_mbps: f32,
     pub health: NetworkHealth,
-    common: OnceLock<Shot>,
+    pub decode: Duration,
+    pub max_gap_ms: u32,
+    mapping: OnceLock<(Size, ScreenMap)>,
+    common: OnceLock<Result<Shot, String>>,
+    alternate: OnceLock<(u32, Result<Shot, String>)>,
 }
 
 #[derive(Clone)]
@@ -171,8 +178,19 @@ impl Video {
 
     pub fn clear(&self) {
         let mut c = self.clock.lock().unwrap();
+        if !c.stopped {
+            let confirm_each = c.confirm_each;
+            self.reset_locked(&mut c, confirm_each);
+        }
+    }
+
+    /// Stop accepting frames synchronously, including an in-flight native
+    /// decode. Only reset() after the receiver has finished can reopen it.
+    pub fn stop(&self) {
+        let mut c = self.clock.lock().unwrap();
         let confirm_each = c.confirm_each;
         self.reset_locked(&mut c, confirm_each);
+        c.stopped = true;
     }
 
     fn reset_locked(&self, c: &mut Clock, confirm_each: bool) {
@@ -213,7 +231,7 @@ impl Video {
 
     #[cfg(test)]
     pub fn publish(&self, w: u32, h: u32, pixels: Vec<u8>) {
-        let _ = self.publish_with_bytes(w, h, pixels, 0);
+        let _ = self.publish_with_bytes(w, h, pixels, 0, Duration::ZERO);
     }
 
     /// Publish a decoded frame along with its compressed payload byte count.
@@ -224,12 +242,23 @@ impl Video {
         h: u32,
         pixels: Vec<u8>,
         encoded_bytes: usize,
+        decode: Duration,
     ) -> Option<(NetworkHealth, bool)> {
         if w == 0 || h == 0 || w > 8192 || h > 8192 || pixels.len() != w as usize * h as usize * 3 {
             return None;
         }
         let rgb = RgbImage::from_raw(w, h, pixels)?;
         let mut c = self.clock.lock().unwrap();
+        if c.stopped {
+            return None;
+        }
+        if c.dimensions.is_some_and(|previous| previous != (w, h)) {
+            // Even a rotation that has already reverted must invalidate the
+            // coordinate proof, outstanding screenshots and fast-tap grant.
+            // The confirmed sender itself hasn't changed.
+            c.epoch += 1;
+        }
+        c.dimensions = Some((w, h));
         let at = Instant::now();
         if let Some(prev) = c.last_at {
             let gap_ms = at.duration_since(prev).as_millis().min(u32::MAX as u128) as u32;
@@ -239,9 +268,21 @@ impl Video {
                     c.min_gap_ms = gap_ms;
                 }
                 c.max_gap_ms = c.max_gap_ms.max(gap_ms);
-                if gap_ms >= 350 {
+                if gap_ms >= 100 {
                     c.stall_gaps += 1;
                 }
+            } else {
+                // Discard an unfinished measurement window after screen idle.
+                c.samples = 0;
+                c.bytes = 0;
+                c.since = None;
+                c.min_gap_ms = 0;
+                c.max_gap_ms = 0;
+                c.stall_gaps = 0;
+                c.window_gap_ms = 0;
+                c.fps = 0.;
+                c.bitrate_mbps = 0.;
+                c.health = NetworkHealth::Good;
             }
         }
         c.last_at = Some(at);
@@ -257,12 +298,12 @@ impl Video {
             // AirPlay naturally drops to 1–12 fps on static or slow-changing UI screens.
             // Treat a window as active high-rate motion only when the sender is actively
             // pushing frames quickly (min gap <= 55 ms and >= 16 frames/s).
-            let active_motion = c.samples >= 16 && c.min_gap_ms > 0 && c.min_gap_ms <= 55;
+            let active_motion = fps >= 16. && c.min_gap_ms <= 55;
             let health = if !active_motion {
                 NetworkHealth::Good
-            } else if c.max_gap_ms >= 450 && c.stall_gaps >= 2 {
+            } else if c.max_gap_ms >= 250 || c.stall_gaps >= 2 {
                 NetworkHealth::Poor
-            } else if c.max_gap_ms >= 220 || c.stall_gaps >= 1 {
+            } else if c.stall_gaps >= 1 {
                 NetworkHealth::Fair
             } else {
                 NetworkHealth::Good
@@ -270,6 +311,7 @@ impl Video {
             c.fps = fps;
             c.bitrate_mbps = bitrate_mbps;
             c.health = health;
+            c.window_gap_ms = c.max_gap_ms;
             c.samples = 1;
             c.bytes = 0;
             c.min_gap_ms = 0;
@@ -287,7 +329,11 @@ impl Video {
             fps: c.fps,
             bitrate_mbps: c.bitrate_mbps,
             health: c.health,
+            decode,
+            max_gap_ms: c.window_gap_ms,
+            mapping: OnceLock::new(),
             common: OnceLock::new(),
+            alternate: OnceLock::new(),
         }));
         if c.waiting {
             c.preview = frame;
@@ -314,6 +360,8 @@ impl Video {
                 "width": f.rgb.width(), "height": f.rgb.height(), "age_ms": f.at.elapsed().as_millis(),
                 "fps": if f.at.elapsed().as_secs() > 1 {0.} else {f.fps},
                 "bitrate_mbps": if f.at.elapsed().as_secs() > 1 {0.} else {f.bitrate_mbps},
+                "decode_ms": f.decode.as_secs_f64() * 1000.,
+                "max_frame_gap_ms": f.max_gap_ms,
                 "network_health": f.health.as_str()}),
             Err(_) => json!({"connected":false}),
         }
@@ -368,22 +416,47 @@ impl Video {
             .clone()
             .ok_or_else(|| anyhow!("no mirror connected"))?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
-        if let Some(f) = &prior {
-            ensure!(frame.epoch == f.epoch, "mirror session changed");
-        }
-        let initial = frame.seq;
+        // Compare the subscribed slot itself. A complete result can arrive
+        // between the board's button-down and its acknowledgement. An idle
+        // phone may never send a second copy of that result.
+        let base = prior.as_ref().unwrap_or(&frame);
+        let (initial, epoch, dimensions) = (base.seq, base.epoch, base.rgb.dimensions());
+        let mut baseline = sample(&base.rgb);
         let mut changed = false;
         let mut last_change = tokio::time::Instant::now();
-        // AirPlay can deliver an entire stable cursor movement before the
-        // button-up reaches the display. Keep the full-screen observer open
-        // through that gap. Explicit result regions have no minimum delay.
-        let earliest = if prior.is_some() {
+        let mut earliest = if prior.is_some() {
             last_change + Duration::from_millis(220)
         } else {
             last_change
         };
-        let mut baseline = sample(&prior.as_ref().unwrap_or(&frame).rgb);
         loop {
+            ensure!(
+                frame.epoch == epoch && frame.rgb.dimensions() == dimensions,
+                "mirror session or dimensions changed"
+            );
+            if frame.seq > initial {
+                let current = sample(&frame.rgb);
+                let mut strong = 0;
+                let mut fading = 0;
+                for (a, b) in current.iter().zip(&baseline) {
+                    let delta = a.abs_diff(*b);
+                    strong += usize::from(delta > 18);
+                    fading += usize::from(delta > 5);
+                }
+                // Keep the original six-channel threshold for the first
+                // reaction. Afterward, allow a low-contrast fade to extend
+                // settling without letting isolated JPEG noise keep it open.
+                if strong >= 6 || (changed && fading >= current.len() / 20) {
+                    changed = true;
+                    last_change = tokio::time::Instant::now();
+                    baseline = current;
+                    // A small change may be the pointer arriving ahead of
+                    // the actual click. A full scene change can settle now.
+                    if strong >= current.len() / 6 {
+                        earliest = last_change;
+                    }
+                }
+            }
             let next = if changed {
                 deadline.min(earliest.max(last_change + Duration::from_millis(settle)))
             } else {
@@ -398,25 +471,10 @@ impl Video {
                 );
                 return Ok((changed, frame));
             }
-            let new = rx
+            frame = rx
                 .borrow_and_update()
                 .clone()
                 .ok_or_else(|| anyhow!("mirror disconnected"))?;
-            ensure!(new.epoch == frame.epoch, "mirror session changed");
-            let cur = sample(&new.rgb);
-            if cur
-                .iter()
-                .zip(&baseline)
-                .filter(|(a, b)| a.abs_diff(**b) > 18)
-                .take(6)
-                .count()
-                >= 6
-            {
-                changed = true;
-                last_change = tokio::time::Instant::now();
-                baseline = cur;
-            }
-            frame = new;
         }
     }
 }
@@ -440,7 +498,13 @@ fn sample(rgb: &RgbImage) -> [u8; 32 * 56 * 3] {
 
 impl Frame {
     pub fn map(&self, size: Size) -> ScreenMap {
-        ScreenMap::detect(&self.rgb, size.0 as f64, size.1 as f64)
+        let detect = || ScreenMap::detect(&self.rgb, size.0 as f64, size.1 as f64);
+        let &(cached_size, map) = self.mapping.get_or_init(|| (size, detect()));
+        if cached_size == size {
+            map
+        } else {
+            detect()
+        }
     }
 
     fn attach_meta(&self, mut shot: Shot, size: Size) -> Shot {
@@ -460,26 +524,32 @@ impl Frame {
     }
 
     pub fn screenshot_cached(&self, size: Size, side: u32) -> Option<Shot> {
-        if side != 1024 {
-            return None;
-        }
-        self.common
-            .get()
-            .cloned()
-            .map(|shot| self.attach_meta(shot, size))
+        let result = if side == 1024 {
+            self.common.get()?
+        } else {
+            &self.alternate.get().filter(|(key, _)| *key == side)?.1
+        };
+        result
+            .as_ref()
+            .ok()
+            .map(|shot| self.attach_meta(shot.clone(), size))
     }
 
     pub fn screenshot(&self, size: Size, side: u32) -> Result<Shot> {
         ensure!((128..=2160).contains(&side), "max_side must be 128..2160");
-        let shot = if side == 1024 {
-            if self.common.get().is_none() {
-                let _ = self.common.set(self.encode(side)?);
-            }
-            self.common.get().unwrap().clone()
+        // Bound memory to two images per retained frame. Concurrent requests
+        // for the same side share the encode, even on the first request.
+        let encode = || self.encode(side).map_err(|e| e.to_string());
+        let result = if side == 1024 {
+            self.common.get_or_init(encode)
         } else {
-            self.encode(side)?
+            let (key, result) = self.alternate.get_or_init(|| (side, encode()));
+            if *key != side {
+                return Ok(self.attach_meta(self.encode(side)?, size));
+            }
+            result
         };
-        Ok(self.attach_meta(shot, size))
+        Ok(self.attach_meta(result.clone().map_err(anyhow::Error::msg)?, size))
     }
 
     fn encode(&self, side: u32) -> Result<Shot> {
@@ -504,15 +574,21 @@ impl Frame {
             } else {
                 (w, h, self.rgb.as_raw().as_slice())
             };
-            jpeg.clear();
-            jpeg_encoder::Encoder::new(&mut *jpeg, 87).encode(
-                raw_rgb,
-                out_w as u16,
-                out_h as u16,
-                jpeg_encoder::ColorType::Rgb,
-            )?;
+            if jpeg.is_none() {
+                let mut compressor = turbojpeg::Compressor::new()?;
+                compressor.set_quality(87)?;
+                compressor.set_subsamp(turbojpeg::Subsamp::Sub2x2)?;
+                *jpeg = Some(compressor);
+            }
+            let encoded = jpeg.as_mut().unwrap().compress_to_owned(turbojpeg::Image {
+                pixels: raw_rgb,
+                width: out_w as usize,
+                height: out_h as usize,
+                pitch: out_w as usize * 3,
+                format: turbojpeg::PixelFormat::RGB,
+            })?;
             Ok(Shot {
-                data: STANDARD.encode(&*jpeg),
+                data: STANDARD.encode(&*encoded),
                 meta: json!({
                     "seq":self.seq,"epoch":self.epoch,"width":out_w,"height":out_h
                 }),

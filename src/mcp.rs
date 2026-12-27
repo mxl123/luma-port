@@ -51,7 +51,7 @@ macro_rules! params {
     }
 }
 params!(Point { x: f64, y: f64 });
-params!(Tap { x:f64, y:f64, observe:Option<bool>, observe_region:Option<[f64;4]> });
+params!(Tap { x:f64, y:f64, fast: Option<bool>, observe:Option<bool>, observe_region:Option<[f64;4]>, max_side:Option<u32> });
 params!(Hold { x:f64, y:f64, ms: Option<u64> });
 params!(Swipe { x1:f64, y1:f64, x2:f64, y2:f64, duration_ms:Option<u64> });
 params!(Scroll { dy:i32, dx:Option<i32> });
@@ -83,6 +83,7 @@ impl Phone {
             "width": w,
             "height": h,
             "paused": self.hub.control.paused(),
+            "fast_taps_allowed": self.hub.control.mcp_estimates_allowed(),
             "coordinate_origin": "top-left",
             "stream": stream,
             "profiles": self.hub.control.profiles(),
@@ -91,7 +92,8 @@ impl Phone {
         })
     }
     fn finish(&self, name: &'static str, start: Instant, result: Result<CallToolResult>) -> Reply {
-        self.hub.record(name, start.elapsed(), result.is_ok());
+        self.hub
+            .record(false, name, start.elapsed(), result.is_ok());
         Ok(result.unwrap_or_else(fail))
     }
 
@@ -107,16 +109,20 @@ impl Phone {
         let mut shot = if let Some(cached) = f.screenshot_cached(size, side) {
             cached
         } else {
-            let _permit = self
+            let permit = self
                 .hub
                 .encoders
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| anyhow::anyhow!("screenshot busy, retry shortly"))?;
-            tokio::task::spawn_blocking(move || f.screenshot(size, side)).await??
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                f.screenshot(size, side)
+            })
+            .await??
         };
         ensure!(
-            self.hub.video.latest()?.epoch == epoch,
+            self.hub.video.latest()?.epoch == epoch && self.hub.size() == size,
             "mirror session changed"
         );
         if !extra.is_null() {
@@ -128,49 +134,68 @@ impl Phone {
         ]))
     }
 
-    async fn action(
-        &self,
-        name: &'static str,
-        args: Value,
-        observe: bool,
-        region: Option<[f64; 4]>,
-    ) -> Reply {
+    async fn action(&self, name: &'static str, args: Value) -> Reply {
         let start = Instant::now();
+        let ctrl = self.hub.control.clone();
+        let epoch = ctrl.input_epoch();
         let result = async {
-            ensure!(
-                region.is_none() || observe,
-                "observe_region requires observe=true"
-            );
-            let prior = if observe {
-                let frame = self.hub.video.latest()?;
-                let region = region
-                    .map(|r| crate::video::Region::new(&frame, self.hub.size(), r))
-                    .transpose()?;
-                Some((frame, region))
-            } else {
-                None
-            };
-            let ctrl = self.hub.control.clone();
-            let val = tokio::task::spawn_blocking(move || ctrl.call(name, &args)).await??;
-            if let Some((before, region)) = prior {
-                // HID already ran. Never turn observation failure into an invitation to retry a press.
-                let after = async {
-                    let (changed, frame) = match region {
-                        Some(r) => self.hub.video.region_change(before, r).await?,
-                        None => self.hub.video.change(850, 80, Some(before)).await?,
-                    };
-                    self.picture(frame, None, json!({"action":val,"changed":changed}))
-                        .await
-                }
-                .await;
-                return Ok(after.unwrap_or_else(|e| {
-                    success(json!({"action":val,"observation_error":e.to_string()}))
-                }));
-            }
+            let val =
+                tokio::task::spawn_blocking(move || ctrl.call_at(name, &args, epoch)).await??;
             Ok(success(val))
         }
         .await;
         self.finish(name, start, result)
+    }
+
+    async fn observe_tap(&self, p: Tap) -> Result<CallToolResult> {
+        let observe = p.observe != Some(false)
+            && (p.observe == Some(true) || p.observe_region.is_some() || p.max_side.is_some());
+        ensure!(
+            observe || (p.observe_region.is_none() && p.max_side.is_none()),
+            "observe_region and max_side require observation"
+        );
+        ensure!(
+            (128..=2160).contains(&p.max_side.unwrap_or(1024)),
+            "max_side must be 128..2160"
+        );
+        let ctrl = self.hub.control.clone();
+        let epoch = ctrl.input_epoch();
+        let size = self.hub.size();
+        let video = self.hub.video.clone();
+        let prior = video.latest()?;
+        let region = p
+            .observe_region
+            .map(|r| crate::video::Region::new(&prior, size, r))
+            .transpose()?;
+        let (val, before) = tokio::task::spawn_blocking(move || {
+            ctrl.tap_observed(epoch, (p.x, p.y), size, video, prior, p.fast == Some(true))
+        })
+        .await??;
+
+        if !observe {
+            return Ok(success(val));
+        }
+        // An acknowledged click must never be reported as a failed input if
+        // observation or encoding fails. It must not be repeated automatically.
+        let wait = Instant::now();
+        let after = async {
+            let (changed, frame) = match region {
+                Some(r) => self.hub.video.region_change(before, r).await?,
+                None => self.hub.video.change(850, 80, Some(before)).await?,
+            };
+            ensure!(size == self.hub.size(), "mapping changed after tap");
+            self.picture(
+                frame,
+                p.max_side,
+                json!({
+                    "action": val, "changed": changed, "observe_ms":wait.elapsed().as_millis()
+                }),
+            )
+            .await
+        }
+        .await;
+        Ok(after
+            .unwrap_or_else(|e| success(json!({"action":val,"observation_error":e.to_string()}))))
     }
 
     async fn watch(&self, p: Watch, picture: bool) -> Reply {
@@ -207,7 +232,7 @@ impl Phone {
 impl Phone {
     #[tool(description = "Query ESP32 HID connection, calibration and transport status.")]
     async fn status(&self) -> Reply {
-        self.action("status", json!({}), false, None).await
+        self.action("status", json!({})).await
     }
 
     #[tool(
@@ -226,7 +251,6 @@ impl Phone {
         let result = async move {
             let val = tokio::task::spawn_blocking(move || {
                 let status = hub.control.set_screen_size(p.width, p.height)?;
-                *hub.dimensions.write().unwrap() = (p.width, p.height);
                 Ok::<Value, anyhow::Error>(status)
             })
             .await??;
@@ -265,36 +289,40 @@ impl Phone {
     }
 
     #[tool(
-        description = "Tap mapped x,y once. Set observe=true for a screenshot. For the first visible result, supply observe_region=[x,y,width,height] in portrait points around the expected change, away from the pointer. Check changed and the JPEG. Do not repeat if observation fails."
+        description = "Tap mapped x,y once with visual correction. Use fast=true only for large, low-risk targets when screen_info.fast_taps_allowed is true. Estimates can drift. Set observe=true for a screenshot, optionally max_side=128..2160 (default 1024). For the first visible result, supply observe_region=[x,y,width,height] in portrait points around the expected change, away from the pointer. Check changed and the JPEG. Do not repeat if observation fails."
     )]
     async fn tap(&self, Parameters(p): Parameters<Tap>) -> Reply {
-        self.action(
-            "tap",
-            json!({"x":p.x,"y":p.y}),
-            p.observe.unwrap_or(p.observe_region.is_some()),
-            p.observe_region,
-        )
-        .await
+        if p.observe_region.is_some()
+            || p.max_side.is_some()
+            || p.observe == Some(true)
+            || p.fast == Some(true)
+        {
+            let start = Instant::now();
+            let result = self.observe_tap(p).await;
+            self.finish("tap", start, result)
+        } else {
+            self.action("tap", json!({"x":p.x,"y":p.y})).await
+        }
     }
 
     #[tool(description = "Move the pointer to x,y without clicking.")]
     async fn move_to(&self, Parameters(p): Parameters<Point>) -> Reply {
-        self.action("move_to", json!(p), false, None).await
+        self.action("move_to", json!(p)).await
     }
 
     #[tool(description = "Press at x,y for ms milliseconds (default 800).")]
     async fn long_press(&self, Parameters(p): Parameters<Hold>) -> Reply {
-        self.action("long_press", json!(p), false, None).await
+        self.action("long_press", json!(p)).await
     }
 
     #[tool(description = "Drag from x1,y1 to x2,y2. Optional duration_ms.")]
     async fn swipe(&self, Parameters(p): Parameters<Swipe>) -> Reply {
-        self.action("swipe", json!(p), false, None).await
+        self.action("swipe", json!(p)).await
     }
 
     #[tool(description = "Scroll wheel steps. Positive dy scrolls down.")]
     async fn scroll(&self, Parameters(p): Parameters<Scroll>) -> Reply {
-        self.action("scroll", json!(p), false, None).await
+        self.action("scroll", json!(p)).await
     }
 
     #[tool(
@@ -302,26 +330,26 @@ impl Phone {
         description = "Type ASCII text on the English keyboard. Tab and newline are supported."
     )]
     async fn type_text(&self, Parameters(p): Parameters<TypeText>) -> Reply {
-        self.action("type", json!(p), false, None).await
+        self.action("type", json!(p)).await
     }
 
     #[tool(
         description = "Send a key or combination such as enter, esc, backspace, ctrl+space or cmd+h."
     )]
     async fn key(&self, Parameters(p): Parameters<Key>) -> Reply {
-        self.action("key", json!(p), false, None).await
+        self.action("key", json!(p)).await
     }
 
     #[tool(description = "Go to the iPhone Home Screen.")]
     async fn home_screen(&self) -> Reply {
-        self.action("home_screen", json!({}), false, None).await
+        self.action("home_screen", json!({})).await
     }
 
     #[tool(
         description = "Park pointer at the top left to restore a known origin without clicking."
     )]
     async fn pointer_home(&self) -> Reply {
-        self.action("pointer_home", json!({}), false, None).await
+        self.action("pointer_home", json!({})).await
     }
 
     #[tool(

@@ -1,5 +1,16 @@
+#[cfg(debug_assertions)]
+mod demo;
+mod diagnostics;
+mod illustration;
+mod input;
+mod jobs;
+#[cfg(target_os = "macos")]
+mod mac_activity;
+use jobs::Task;
 mod panel;
 mod stage;
+#[cfg(test)]
+pub(crate) mod tests;
 mod theme;
 
 use crate::{
@@ -15,7 +26,7 @@ use eframe::egui::*;
 use serde_json::{json, Value};
 use std::{
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc,
     },
@@ -31,7 +42,6 @@ enum Page {
 }
 
 enum Outcome {
-    Ports(Vec<board::Port>),
     Connected(Value, Size),
     Disconnected,
     Board(board::Info),
@@ -43,11 +53,17 @@ enum Msg {
     Stopped(Option<String>),
     Server(Result<u16>),
     Job(Result<Outcome>),
+    Ports(Result<Vec<board::Port>>, bool),
+    SaveFailed(String),
 }
 
 #[derive(Default)]
 struct BoardUi {
     ports: Vec<board::Port>,
+    scanning: bool,
+    last_scan: Option<Instant>,
+    address: String,
+    key: String,
     port: String,
     info: Option<board::Info>,
     ssid: String,
@@ -61,6 +77,7 @@ pub struct Desktop {
     rx: Receiver<Msg>,
     hub: Hub,
     prefs: Settings,
+    writer: Option<crate::settings::Writer>,
     ctx: Context,
     page: Page,
     server: Option<Result<u16>>,
@@ -68,11 +85,15 @@ pub struct Desktop {
     display: Arc<receiver::AdaptiveDisplay>,
     air: String,
     error: Option<String>,
+    receiver_error: Option<String>,
     notice: Option<(String, Instant)>,
     pin_visible: bool,
     compatibility: bool,
     restart_air: bool,
-    task: Option<&'static str>,
+    stopping: bool,
+    task: Option<Task>,
+    task_start: Instant,
+    route_check: Option<Instant>,
     board: BoardUi,
     wifi: bool,
     device: Option<Value>,
@@ -80,6 +101,7 @@ pub struct Desktop {
     synced_size: Size,
     profiles: Vec<crate::control::ProfileSummary>,
     detected_model: Option<String>,
+    suggested: Option<Size>,
     manual_size_override: bool,
     auto_sized_epoch: Option<u64>,
     auto_cal_attempt: Option<(u64, Size)>,
@@ -87,16 +109,86 @@ pub struct Desktop {
     stage_rect: Option<Rect>,
     preview: Option<TextureHandle>,
     seq: u64,
-    pointer_down: Option<(Pos2, Instant, u64)>,
+    pointer_down: Option<input::Capture>,
+    input: input::PreviewInput,
+    typing: String,
+    typed: Arc<AtomicUsize>,
+    refocus_text: bool,
+    shortcut_keys: bool,
     focus: bool,
+    show_diagnostics: bool,
+    preview_window: diagnostics::PreviewWindow,
+    #[cfg(target_os = "macos")]
+    mirror_activity: Option<mac_activity::MirrorActivity>,
+    renderer: &'static str,
     #[cfg(debug_assertions)]
     debug_frame: usize,
+    #[cfg(debug_assertions)]
+    replay: Option<demo::Replay>,
+    // Drop only after the writer has flushed and the session is stopped.
+    _instance: Option<std::fs::File>,
+}
+
+struct StartupNotice {
+    already_running: bool,
+}
+
+impl eframe::App for StartupNotice {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let c = palette(ctx.style().visuals.dark_mode);
+        CentralPanel::default()
+            .frame(Frame::new().fill(c.canvas))
+            .show(ctx, |ui| {
+                let (title, tip) = if self.already_running {
+                    (
+                        "LumaPort 已在运行",
+                        "请切回已打开的窗口操作。当前窗口未连接控制板。",
+                    )
+                } else {
+                    (
+                        "无法打开用户设置",
+                        "请检查用户目录和 .config/lumaport 的读写权限，再重新打开。",
+                    )
+                };
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.5 - 70.).max(0.));
+                    ui.heading(title);
+                    ui.add_space(12.);
+                    ui.colored_label(c.secondary, tip);
+                    ui.add_space(22.);
+                    if ui.button("关闭此窗口").clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
+            });
+    }
 }
 
 impl Desktop {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn open(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
         setup(&cc.egui_ctx);
-        let dir = Settings::dir();
+        #[cfg(debug_assertions)]
+        if let Ok(folder) = std::env::var("LUMAPORT_LAYOUT_TEST") {
+            let mut app = Self::demo(&cc.egui_ctx, folder.into());
+            if cc.gl.is_none() {
+                app.renderer = "wgpu";
+            }
+            return Box::new(app);
+        }
+        let (dir, instance) = match Settings::dir().and_then(|dir| {
+            let instance = Settings::claim(&dir)?;
+            Ok((dir, instance))
+        }) {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Box::new(StartupNotice {
+                    already_running: matches!(
+                        error.downcast_ref(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    ),
+                });
+            }
+        };
         let (prefs, error) = match Settings::load(&dir) {
             Ok(p) => (p, None),
             Err(e) => (
@@ -104,32 +196,69 @@ impl Desktop {
                 Some(format!("未能载入设置，当前使用临时配置。{e:#}")),
             ),
         };
+        let mut app = Self::with_settings(&cc.egui_ctx, dir.clone(), prefs, error);
+        app._instance = Some(instance);
+        if cc.gl.is_none() {
+            app.renderer = "wgpu";
+        }
+        // A damaged settings file must survive temporary defaults and scans.
+        if app.error.is_none() {
+            let tx = app.tx.clone();
+            match crate::settings::Writer::start(dir, move |error| {
+                let _ = tx.send(Msg::SaveFailed(error));
+            }) {
+                Ok(writer) => app.writer = Some(writer),
+                Err(e) => app.error = Some(format!("无法保存设置。{e}")),
+            }
+        }
+        app.start_mcp();
+        app.start_air(&cc.egui_ctx);
+        app.scan();
+        Box::new(app)
+    }
+
+    fn with_settings(
+        ctx: &Context,
+        dir: std::path::PathBuf,
+        prefs: Settings,
+        error: Option<String>,
+    ) -> Self {
         let hub = Hub::new(dir, prefs.size);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             tx,
             rx,
-            ctx: cc.egui_ctx.clone(),
+            ctx: ctx.clone(),
             hub,
             size: prefs.size,
             synced_size: prefs.size,
             profiles: Vec::new(),
-            prefs,
             page: Page::Desk,
             server: None,
             stop: None,
-            display: Arc::new(receiver::AdaptiveDisplay::new(receiver::QualityMode::Auto)),
+            display: Arc::new(receiver::AdaptiveDisplay::new(prefs.quality)),
+            board: BoardUi {
+                address: prefs.address.clone(),
+                key: prefs.board_key.clone(),
+                ..Default::default()
+            },
+            prefs,
+            writer: None,
             air: String::new(),
             error,
+            receiver_error: None,
             notice: None,
             pin_visible: false,
             compatibility: false,
             restart_air: false,
+            stopping: false,
             task: None,
-            board: BoardUi::default(),
+            task_start: Instant::now(),
+            route_check: None,
             wifi: false,
             device: None,
             detected_model: None,
+            suggested: None,
             manual_size_override: false,
             auto_sized_epoch: None,
             auto_cal_attempt: None,
@@ -138,22 +267,32 @@ impl Desktop {
             preview: None,
             seq: 0,
             pointer_down: None,
+            input: Default::default(),
+            typing: String::new(),
+            typed: Arc::default(),
+            refocus_text: false,
+            shortcut_keys: false,
             focus: false,
+            show_diagnostics: false,
+            preview_window: Default::default(),
+            #[cfg(target_os = "macos")]
+            mirror_activity: None,
+            renderer: "OpenGL",
             #[cfg(debug_assertions)]
             debug_frame: 0,
+            #[cfg(debug_assertions)]
+            replay: None,
+            _instance: None,
         };
         app.profiles = app.hub.control.profiles();
-        app.start_mcp();
-        app.start_air(&cc.egui_ctx);
-        let settings_error = app.error.take();
-        app.scan();
-        app.error = settings_error;
         app
     }
 
     fn save(&mut self) {
-        if let Err(e) = self.prefs.save(&Settings::dir()) {
-            self.error = Some(format!("未能保存设置。{e:#}"));
+        if let Some(writer) = &self.writer {
+            if let Err(e) = writer.save(&self.prefs) {
+                self.error = Some(format!("未能保存设置。{e:#}"));
+            }
         }
     }
 
@@ -163,26 +302,57 @@ impl Desktop {
 
     fn start_mcp(&mut self) {
         self.server = None;
-        let (hub, port, token, tx) = (
+        let (mut hub, port, token, tx) = (
             self.hub.clone(),
             self.prefs.port,
             self.prefs.mcp_key.clone(),
             self.tx.clone(),
         );
+        let ctx = self.ctx.clone();
+        let wake = ctx.clone();
+        hub.wake_desktop = Some(Arc::new(move || wake.request_repaint()));
         tokio::spawn(async move {
             if let Err(e) = mcp::serve(hub, port, &token, |p| {
                 let _ = tx.send(Msg::Server(Ok(p)));
+                ctx.request_repaint();
             })
             .await
             {
                 let _ = tx.send(Msg::Server(Err(e)));
+                ctx.request_repaint();
             }
         });
     }
 
+    fn stop_air(&mut self, switch: bool) {
+        let Some(stop) = self.stop.take() else {
+            return;
+        };
+        self.stopping = true;
+        self.cancel_pointer();
+        self.hub.control.interrupt();
+        self.hub.video.stop();
+        self.pin_visible = false;
+        self.typing.clear();
+        if switch {
+            self.compatibility = !self.compatibility;
+            self.restart_air = true;
+            self.receiver_error = None;
+        }
+        self.air = "关闭中".into();
+        let _ = stop.send(());
+    }
+
     fn start_air(&mut self, ctx: &Context) {
+        if self.stopping || self.stop.is_some() {
+            return;
+        }
         self.air = "启动中".into();
+        self.receiver_error = None;
+        self.hub.control.interrupt();
+        self.suggested = None;
         self.hub.video.reset(self.compatibility);
+        self.pin_visible = false;
         self.detected_model = None;
         self.auto_sized_epoch = None;
         self.auto_cal_attempt = None;
@@ -204,14 +374,19 @@ impl Desktop {
             ctx.clone(),
         );
         let clear = video.clone();
+        let ctrl = self.hub.control.clone();
         let adaptive = display.clone();
+        let state_changed = ctx.clone();
+        let stopped = ctx.clone();
         tokio::spawn(async move {
             let result = receiver::run(
                 name.into(),
                 pin,
                 display,
-                move |w, h, rgb, bytes| {
-                    if let Some((health, active)) = video.publish_with_bytes(w, h, rgb, bytes) {
+                move |w, h, rgb, bytes, decode| {
+                    if let Some((health, active)) =
+                        video.publish_with_bytes(w, h, rgb, bytes, decode)
+                    {
                         if let Some(next_tier) = adaptive.observe_network(health, active) {
                             let _ = tier_tx.send(Msg::AdaptiveTier(next_tier));
                         }
@@ -220,185 +395,18 @@ impl Desktop {
                 },
                 move |e| {
                     if e == receiver::Event::Disconnected {
+                        ctrl.interrupt();
                         clear.clear();
                     }
                     let _ = out.send(Msg::Air(e));
+                    state_changed.request_repaint();
                 },
                 rx,
             )
             .await;
             let _ = tx.send(Msg::Stopped(result.err().map(|e| format!("{e:#}"))));
+            stopped.request_repaint();
         });
-    }
-
-    fn job(
-        &mut self,
-        label: &'static str,
-        work: impl FnOnce() -> Result<Outcome> + Send + 'static,
-    ) {
-        if self.task.is_some() {
-            return;
-        }
-        self.task = Some(label);
-        self.error = None;
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(work)
-                .await
-                .unwrap_or_else(|e| Err(e.into()));
-            let _ = tx.send(Msg::Job(result));
-            ctx.request_repaint();
-        });
-    }
-
-    fn scan(&mut self) {
-        self.job("正在查找设备", || Ok(Outcome::Ports(board::ports()?)));
-    }
-
-    fn connect(&mut self) {
-        let link = if self.wifi {
-            Link::Tcp {
-                address: self.prefs.address.clone(),
-                token: self.prefs.board_key.clone(),
-            }
-        } else {
-            Link::Serial(Some(self.board.port.clone()))
-        };
-        let size = self.size;
-        let hub = self.hub.clone();
-        self.job("正在连接", move || {
-            let val = hub.control.connect(link, size.0, size.1)?;
-            *hub.dimensions.write().unwrap() = size;
-            Ok(Outcome::Connected(val, size))
-        });
-    }
-
-    fn apply_size(&mut self, size: Size, automatic: bool) {
-        self.size = size;
-        if !automatic {
-            self.manual_size_override = true;
-        }
-        self.auto_cal_attempt = None;
-        self.auto_cal_note = None;
-        let hub = self.hub.clone();
-        let connected = self.device.is_some();
-        let label = if automatic {
-            "正在自动适配设备"
-        } else {
-            "正在切换分辨率"
-        };
-        self.job(label, move || {
-            let val = hub.control.set_screen_size(size.0, size.1)?;
-            *hub.dimensions.write().unwrap() = size;
-            if connected {
-                Ok(Outcome::Connected(val, size))
-            } else if automatic {
-                Ok(Outcome::Done(String::new()))
-            } else {
-                Ok(Outcome::Done(format!(
-                    "已切换坐标尺寸为 {} × {}",
-                    size.0, size.1
-                )))
-            }
-        });
-        if !connected {
-            self.synced_size = size;
-            self.prefs.size = size;
-            self.save();
-        }
-    }
-
-    fn disconnect(&mut self) {
-        let c = self.hub.control.clone();
-        self.job("正在释放连接", move || {
-            c.disconnect()?;
-            Ok(Outcome::Disconnected)
-        });
-    }
-
-    fn auto_calibrate(&mut self) {
-        let hub = self.hub.clone();
-        self.job("正在自动校准指针", move || {
-            let start = Instant::now();
-            let res = hub.control.call("calibrate", &json!({}));
-            hub.record("calibrate", start.elapsed(), res.is_ok());
-            res?;
-            Ok(Outcome::Connected(
-                hub.control.call("status", &json!({}))?,
-                hub.size(),
-            ))
-        });
-    }
-
-    fn action(&mut self, name: &'static str, args: Value) {
-        let hub = self.hub.clone();
-        let label = if name == "calibrate" {
-            "正在校准指针"
-        } else {
-            "正在执行"
-        };
-        self.job(label, move || {
-            let start = Instant::now();
-            let res = hub.control.call(name, &args);
-            hub.record(name, start.elapsed(), res.is_ok());
-            let result = res?;
-            if name == "status" {
-                return Ok(Outcome::Connected(result, hub.size()));
-            }
-            if name == "calibrate" {
-                return Ok(Outcome::Connected(
-                    hub.control.call("status", &json!({}))?,
-                    hub.size(),
-                ));
-            }
-            Ok(Outcome::Done(String::new()))
-        });
-    }
-
-    fn maintenance(&mut self, kind: &str) {
-        let c = self.hub.control.clone();
-        let port = self.board.port.clone();
-        let previous = self.device.take();
-        self.board.info = None;
-        match kind {
-            "flash" => {
-                self.board.confirm = false;
-                let progress = Arc::new(AtomicU8::new(0));
-                self.board.progress = Some(progress.clone());
-                self.job("正在更新固件，请勿拔线", move || {
-                    c.disconnect()?;
-                    Ok(Outcome::Done(board::flash(&port, move |v| {
-                        progress.store(v, Ordering::Relaxed)
-                    })?))
-                });
-            }
-            "wifi" => {
-                if self.prefs.board_key.is_empty() {
-                    self.prefs.board_key = secret();
-                }
-                if let Err(e) = self.prefs.save(&Settings::dir()) {
-                    self.device = previous;
-                    self.error = Some(format!("控制密钥保存失败。{e}"));
-                    return;
-                }
-                let (ssid, pass, key) = (
-                    self.board.ssid.clone(),
-                    std::mem::take(&mut self.board.password),
-                    self.prefs.board_key.clone(),
-                );
-                self.job("正在配置网络", move || {
-                    c.disconnect()?;
-                    Ok(Outcome::Board(board::configure_wifi(
-                        &port, &ssid, &pass, &key,
-                    )?))
-                });
-            }
-            _ => self.job("正在读取设备", move || {
-                c.disconnect()?;
-                Ok(Outcome::Board(board::inspect(&port)?))
-            }),
-        }
     }
 
     fn maybe_auto_adapt(&mut self) {
@@ -407,6 +415,12 @@ impl Desktop {
         }
         // 1. Auto-detect screen size from the first confirmed frame if model wasn't reported.
         if let Ok(frame) = self.hub.video.latest() {
+            if !self.manual_size_override {
+                if let Some(size) = self.suggested.take().filter(|size| *size != self.size) {
+                    self.apply_size(size, true);
+                    return;
+                }
+            }
             if self.auto_sized_epoch != Some(frame.epoch) && !self.manual_size_override {
                 self.auto_sized_epoch = Some(frame.epoch);
                 if self.detected_model.is_none() {
@@ -432,10 +446,9 @@ impl Desktop {
 
             // 2. Auto-calibrate pointer once when board is connected, mirror is confirmed & portrait,
             //    and this device profile is not yet calibrated.
-            let needs_cal = self
-                .device
-                .as_ref()
-                .is_some_and(|d| d["calibrated"] != true);
+            let needs_cal = self.device.as_ref().is_some_and(|d| {
+                d["calibrated"] != true && matches!(d["route"].as_str(), Some("ble" | "usb"))
+            });
             if needs_cal
                 && !self.hub.control.paused()
                 && !frame.map(self.size).landscape()
@@ -451,6 +464,30 @@ impl Desktop {
     fn poll(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
+                Msg::SaveFailed(e) => self.error = Some(e),
+                Msg::Ports(result, manual) => {
+                    self.board.scanning = false;
+                    if self.board.progress.is_some() {
+                        continue;
+                    }
+                    match result {
+                        Ok(ports) => {
+                            if ports != self.board.ports || manual {
+                                self.board.ports = ports;
+                                self.board.confirm = false;
+                                if !self.board.ports.iter().any(|p| p.name == self.board.port) {
+                                    self.board.port = match self.board.ports.as_slice() {
+                                        [only] => only.name.clone(),
+                                        _ => String::new(),
+                                    };
+                                    self.board.info = None;
+                                }
+                            }
+                        }
+                        Err(e) if manual => self.error = Some(format!("{e:#}")),
+                        Err(_) => {}
+                    }
+                }
                 Msg::Server(s) => self.server = Some(s),
                 Msg::AdaptiveTier(tier) => {
                     self.toast(format!(
@@ -460,20 +497,25 @@ impl Desktop {
                 }
                 Msg::Stopped(err) => {
                     self.stop = None;
-                    self.hub.video.clear();
+                    self.stopping = false;
+                    self.hub.control.interrupt();
+                    self.hub.video.stop();
+                    self.typing.clear();
                     self.air = "已停止".into();
-                    if let Some(e) = err {
-                        self.error = Some(e);
-                    }
+                    self.receiver_error = err;
                     if std::mem::take(&mut self.restart_air) {
                         self.start_air(&self.ctx.clone());
                     }
                 }
+                Msg::Air(_) if self.stopping => {}
                 Msg::Air(e) => match e {
                     receiver::Event::Ready => self.air = "等待投屏".into(),
                     receiver::Event::Disconnected => {
+                        self.typing.clear();
+                        self.pin_visible = false;
                         self.air = "等待投屏".into();
                         self.detected_model = None;
+                        self.suggested = None;
                         self.manual_size_override = false;
                         self.auto_sized_epoch = None;
                         self.auto_cal_attempt = None;
@@ -483,19 +525,16 @@ impl Desktop {
                         self.pin_visible = true;
                         self.air = "请在手机输入配对码".into();
                     }
-                    receiver::Event::ClientInfo { model, name } => {
-                        if let Some(sug) = self.hub.control.suggest_for_model(&model) {
-                            self.detected_model = Some(sug.label.clone());
-                            if !self.manual_size_override && (sug.width, sug.height) != self.size {
-                                self.apply_size((sug.width, sug.height), true);
-                            }
-                        } else if !name.is_empty() {
-                            self.detected_model = Some(name);
-                        }
+                    receiver::Event::ClientInfo { model } => {
+                        let suggestion = self.hub.control.suggest_for_model(&model);
+                        self.suggested = suggestion.as_ref().map(|s| (s.width, s.height));
+                        self.detected_model = suggestion.map(|s| s.label);
+                        self.auto_sized_epoch = None;
                     }
                     receiver::Event::Negotiating => self.air = "正在连接".into(),
                     receiver::Event::WaitingVideo => self.air = "等待画面".into(),
                     receiver::Event::Connected => {
+                        self.receiver_error = None;
                         self.pin_visible = false;
                         self.air = if self.compatibility {
                             "待确认"
@@ -504,71 +543,80 @@ impl Desktop {
                         }
                         .into()
                     }
-                    receiver::Event::Error(e) => self.error = Some(e),
+                    receiver::Event::Error(e) => self.receiver_error = Some(e),
                 },
                 Msg::Job(res) => {
+                    self.pointer_down = None;
+                    self.input.pending = None;
                     let prior = self.task.take();
                     let flashed = self.board.progress.take().is_some();
+                    if res.is_ok() && prior == Some(Task::Size) {
+                        self.manual_size_override = true;
+                    }
                     match res {
                         Err(e) => {
-                            if prior == Some("正在自动校准指针") {
-                                let detail = format!("{e:#}");
-                                let note = if detail.contains("pointer not found")
-                                    || detail.contains("cursor not found")
-                                    || detail.contains("pointer_lost")
+                            self.handle_job_error(prior, &e);
+                            if prior == Some(Task::Type) {
+                                self.refocus_text = false;
+                                let confirmed = self.typed.load(Ordering::Acquire);
+                                let total = self.typing.len();
+                                if confirmed > 0
+                                    && confirmed <= total
+                                    && self.typing.is_char_boundary(confirmed)
                                 {
-                                    "未能自动找到红色指针，请确认已在 iPhone 开启「辅助触控」并将指针颜色设为红色。"
-                                        .into()
-                                } else {
-                                    format!("指针自动校准未完成，可点下方重试（{}）", detail)
-                                };
-                                self.auto_cal_note = Some(note);
-                            } else {
-                                self.error = Some(format!("{e:#}"));
+                                    self.typing.drain(..confirmed);
+                                    let sent =
+                                        format!("控制板已确认 {confirmed} / {total} 个字符。");
+                                    self.error = Some(format!(
+                                        "{sent}已保留未确认部分，请核对手机后再发送。"
+                                    ));
+                                } else if total > 0 && self.error.is_none() {
+                                    self.toast("输入已中止，请先核对手机上已显示的内容。");
+                                }
                             }
-                        }
-                        Ok(Outcome::Ports(ports)) => {
-                            self.board.ports = ports;
-                            if !self.board.ports.iter().any(|p| p.name == self.board.port) {
-                                self.board.port = self
-                                    .board
-                                    .ports
-                                    .first()
-                                    .map(|p| p.name.clone())
-                                    .unwrap_or_default();
-                                self.board.info = None;
-                            }
-                            self.board.confirm = false;
                         }
                         Ok(Outcome::Connected(data, size)) => {
+                            self.route_check = (data["route"] == "none").then(Instant::now);
+                            let save_link = prior == Some(Task::Connect) && self.wifi;
+                            if save_link {
+                                self.prefs.address = self.board.address.trim().to_owned();
+                                self.prefs.board_key = self.board.key.clone();
+                            }
+                            if save_link || self.prefs.size != size {
+                                self.prefs.size = size;
+                                self.save();
+                            }
                             self.device = Some(data);
                             self.size = size;
                             self.synced_size = size;
-                            self.prefs.size = size;
                             self.profiles = self.hub.control.profiles();
                             self.auto_cal_note = None;
-                            self.save();
-                            if prior == Some("正在自动校准指针") {
+                            if prior == Some(Task::AutoCalibrate) {
                                 self.toast("指针已自动校准");
-                            } else if prior == Some("正在校准指针") {
+                            } else if prior == Some(Task::Calibrate) {
                                 self.toast("指针校准完成");
                             }
                         }
                         Ok(Outcome::Disconnected) => {
-                            self.device = None;
-                            self.auto_cal_attempt = None;
-                            self.auto_cal_note = None;
+                            self.clear_device();
                             self.profiles = self.hub.control.profiles();
                         }
                         Ok(Outcome::Board(info)) => {
+                            self.board.key = self.prefs.board_key.clone();
                             if let Some(ip) = &info.ip {
-                                self.prefs.address = format!("{ip}:7777");
-                                self.save();
+                                self.board.address = format!("{ip}:7777");
+                                if prior == Some(Task::Configure) {
+                                    self.prefs.address = self.board.address.clone();
+                                    self.save();
+                                }
                             }
                             self.board.info = Some(info);
                             self.toast("已更新控制板信息");
                         }
                         Ok(Outcome::Done(message)) => {
+                            if prior == Some(Task::Type) {
+                                self.typing.clear();
+                            }
                             if !message.is_empty() {
                                 self.toast(message);
                             }
@@ -586,6 +634,29 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        if self.debug_frame == 0
+            && std::env::var_os("LUMAPORT_LAYOUT_TEST").is_some()
+            && std::env::var_os("LUMAPORT_TEST_UPLOAD").is_some()
+        {
+            self.debug_frame = 55;
+            demo::benchmark_upload(_frame);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        self.render(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_pointer();
+        self.hub.control.set_paused(true);
+        self.stop_air(false);
+        let _ = self.hub.control.disconnect();
+    }
+}
+
+impl Desktop {
+    fn render(&mut self, ctx: &Context) {
         // Keep UI size synced when an MCP client changes screen size externally.
         let hub_size = self.hub.size();
         if hub_size != self.synced_size {
@@ -593,31 +664,73 @@ impl eframe::App for Desktop {
             self.size = hub_size;
             self.prefs.size = hub_size;
             self.profiles = self.hub.control.profiles();
+            if let Some(data) = &mut self.device {
+                data["calibrated"] = json!(self
+                    .profiles
+                    .iter()
+                    .any(|p| p.calibrated && (p.width, p.height) == hub_size));
+                data["width"] = json!(hub_size.0);
+                data["height"] = json!(hub_size.1);
+            }
+            self.input.fast_reset();
+            self.auto_cal_attempt = None;
+            self.auto_cal_note = None;
             self.save();
         }
         self.poll();
+        if self.focus
+            || self.page != Page::Desk
+            || ctx.input(|i| !i.focused || i.pointer.any_pressed())
+        {
+            self.refocus_text = false;
+        }
+        if self.hub.control.take_link_loss() && self.device.is_some() {
+            self.clear_device();
+            self.error
+                .get_or_insert_with(|| "控制板连接已断开，请重新连接。".into());
+        }
+        if self
+            .board
+            .last_scan
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+            && self.task.is_none()
+            && !self.focus
+            && (self.page == Page::Board
+                || (self.page == Page::Desk && self.device.is_none() && !self.wifi))
+        {
+            self.refresh_ports(false);
+        }
+        if self.device.is_some()
+            && self.task.is_none()
+            && self
+                .route_check
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.route_check = Some(Instant::now());
+            self.action("check_route", json!({}));
+        }
         self.maybe_auto_adapt();
+        self.sync_input();
         ctx.request_repaint_after(Duration::from_millis(if self.task.is_some() {
             70
         } else {
             320
         }));
-        if ctx.input(|i| i.viewport().close_requested()) && self.board.progress.is_some() {
+        if ctx.input(|i| i.viewport().close_requested())
+            && matches!(self.task, Some(Task::Flash | Task::Configure))
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.toast("固件更新中，请保持程序运行");
+            self.toast("正在写入控制板，请等待完成后再关闭");
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.focus {
-                self.focus = false;
-            } else {
-                self.hub.control.set_paused(true);
-            }
+            self.pause(true);
+            self.focus = false;
         }
         let c = palette(ctx.style().visuals.dark_mode);
         // Never add bottom panels that steal CentralPanel height and resize the mirrored screen.
         if !self.focus {
             SidePanel::right("settings")
-                .exact_width(340.)
+                .exact_width((ctx.content_rect().width() * 0.33).clamp(340., 376.))
                 .resizable(false)
                 .frame(Frame::new().fill(c.panel).inner_margin(INSET))
                 .show(ctx, |ui| self.inspector(ui));
@@ -633,15 +746,17 @@ impl eframe::App for Desktop {
         let overlay_w = (stage.width() - 32.).clamp(220., 520.);
         let mut toast_y = stage.bottom() - 62.;
 
-        if let Some(error) = self.error.clone() {
+        if let Some(error) = self.error.clone().or_else(|| self.receiver_error.clone()) {
             let resp = Area::new("err_overlay".into())
+                .fade_in(false)
+                .movable(false)
                 .fixed_pos(pos2(stage.center().x, stage.bottom() - 62.))
                 .pivot(Align2::CENTER_BOTTOM)
                 .order(Order::Foreground)
                 .show(ctx, |ui| {
                     Frame::new()
-                        .fill(c.panel.gamma_multiply(0.96))
-                        .stroke(Stroke::new(1., c.error.gamma_multiply(0.55)))
+                        .fill(c.panel)
+                        .stroke(Stroke::new(1_f32, c.error.gamma_multiply(0.55)))
                         .corner_radius(10)
                         .shadow(Shadow {
                             offset: [0, 4],
@@ -651,14 +766,17 @@ impl eframe::App for Desktop {
                         })
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
-                            ui.set_max_width(overlay_w);
-                            ui.horizontal(|ui| {
-                                ui.add(Label::new(RichText::new(error).color(c.error)).wrap());
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("关闭").clicked() {
-                                        self.error = None;
-                                    }
+                            ui.set_width(overlay_w - 28.);
+                            ui.horizontal_top(|ui| {
+                                let width = ui.available_width() - 60.;
+                                ui.allocate_ui(vec2(width, 0.), |ui| {
+                                    let text =
+                                        RichText::new(jobs::short_message(&error)).color(c.error);
+                                    ui.add(Label::new(text).wrap());
                                 });
+                                if ui.button("关闭").clicked() && self.error.take().is_none() {
+                                    self.receiver_error = None;
+                                }
                             });
                         });
                 });
@@ -668,6 +786,8 @@ impl eframe::App for Desktop {
         if let Some((text, when)) = &self.notice {
             if when.elapsed().as_secs_f32() < 3.5 {
                 Area::new("toast".into())
+                    .fade_in(false)
+                    .movable(false)
                     .fixed_pos(pos2(stage.center().x, toast_y))
                     .pivot(Align2::CENTER_BOTTOM)
                     .order(Order::Tooltip)
@@ -685,15 +805,10 @@ impl eframe::App for Desktop {
                 self.notice = None;
             }
         }
+        if self.show_diagnostics {
+            self.diagnostics(ctx);
+        }
         #[cfg(debug_assertions)]
         self.snapshot(ctx);
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.hub.control.set_paused(true);
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let _ = self.hub.control.disconnect();
     }
 }

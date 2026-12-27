@@ -1,0 +1,391 @@
+//! Drive real egui button events through the desktop and the loopback ESP32.
+//! Do not start discovery, touch a user profile, or require physical devices.
+use super::*;
+
+fn desktop() -> Desktop {
+    let ctx = Context::default();
+    setup(&ctx);
+    let dir = std::env::temp_dir().join(format!("lumaport-layout-{}", secret()));
+    let mut prefs = Settings::create(&dir);
+    prefs.size = (414, 736);
+    Desktop::with_settings(&ctx, dir, prefs, None)
+}
+
+fn pass(app: &mut Desktop, events: Vec<Event>) {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 850.))),
+        events,
+        ..Default::default()
+    };
+    let _ = app.ctx.clone().run(input, |ctx| {
+        app.poll();
+        CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| app.stage(ui));
+    });
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drag_reaches_esp_before_pointer_up() -> Result<()> {
+    let mut app = desktop();
+    let (tx, rx) = mpsc::channel();
+    let worker = crate::integration::watched_board(&app.hub, move |line| {
+        let _ = tx.send(line.to_owned());
+    })?;
+    app.device = Some(json!({"route":"ble","calibrated":true}));
+    app.hub.video.publish(414, 736, vec![50; 414 * 736 * 3]);
+    let start = pos2(420., 500.);
+    let end = pos2(420., 370.);
+    pass(&mut app, vec![Event::PointerMoved(start)]);
+    pass(&mut app, vec![button(start, true)]);
+    pass(&mut app, vec![Event::PointerMoved(end)]);
+    // Give the host time to locate the start. No mouse-up was sent.
+    let mut pressed = false;
+    let mut moved_down = false;
+    let until = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < until && !moved_down {
+        pass(&mut app, vec![]);
+        for line in rx.try_iter() {
+            pressed |= line == "press left";
+            moved_down |= pressed && line.starts_with("move ");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pass(&mut app, vec![button(end, false)]);
+    let until = Instant::now() + Duration::from_secs(2);
+    while app.task.is_some() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pass(&mut app, vec![]);
+    }
+    app.hub.control.disconnect()?;
+    let lines = worker.join().unwrap()?;
+    assert!(moved_down, "no drag reached ESP32 until release: {lines:?}");
+    assert_eq!(lines.iter().filter(|l| *l == "press left").count(), 1);
+    assert_eq!(lines.iter().filter(|l| *l == "release left").count(), 1);
+    assert!(!lines.iter().any(|l| l.starts_with("click ")));
+    Ok(())
+}
+
+#[test]
+#[ignore = "run with cargo test --release --locked preview_benchmark -- --ignored --nocapture"]
+fn preview_benchmark() {
+    let mut app = desktop();
+    let pixels = iphone_mcp_vision::synth::background(884, 1920, 24).into_raw();
+    let mut samples = Vec::new();
+    for i in 0..110 {
+        app.hub.video.publish(884, 1920, pixels.clone());
+        let start = Instant::now();
+        pass(&mut app, vec![]);
+        let elapsed = start.elapsed().as_micros();
+        assert_eq!(app.seq, i + 1);
+        if i >= 10 {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort_unstable();
+    println!(
+        "884x1920 desktop preview, CPU only (100 frames): p50={} µs, p95={} µs",
+        samples[49], samples[94]
+    );
+}
+
+#[test]
+fn preview_pixels_match_egui_at_unaligned_widths() {
+    for w in [2, 3, 7, 31, 33, 180, 321, 664, 884, 1920] {
+        let h = 13;
+        let pixels: Vec<_> = (0..w * h * 3).map(|i| (i * 67 % 255) as u8).collect();
+        let img = super::stage::preview_image(w, h, &pixels);
+        assert_eq!(
+            img,
+            ColorImage::from_rgb([w as usize, h as usize], &pixels),
+            "width {w}"
+        );
+    }
+}
+
+struct Preview {
+    app: Desktop,
+    rx: Receiver<String>,
+    worker: std::thread::JoinHandle<Result<Vec<String>>>,
+}
+
+impl Preview {
+    fn new() -> Result<Self> {
+        let mut app = desktop();
+        let (tx, rx) = mpsc::channel();
+        let worker = crate::integration::watched_board(&app.hub, move |line| {
+            let _ = tx.send(line.to_owned());
+        })?;
+        app.device = Some(json!({"route":"ble","calibrated":true}));
+        app.hub.video.publish(414, 736, vec![50; 414 * 736 * 3]);
+        app.focus = true;
+        app.manual_size_override = true;
+        let mut p = Self { app, rx, worker };
+        p.frame(vec![Event::PointerMoved(pos2(420., 385.))], true);
+        Ok(p)
+    }
+    fn frame(&mut self, events: Vec<Event>, focused: bool) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 740.))),
+            events,
+            focused,
+            ..Default::default()
+        };
+        let _ = self.app.ctx.clone().run(input, |ctx| self.app.render(ctx));
+    }
+    fn events(&mut self, events: Vec<Event>) {
+        self.frame(events, true);
+    }
+    async fn idle(&mut self) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while self.app.task.is_some() {
+                tokio::time::sleep(Duration::from_millis(4)).await;
+                self.events(vec![]);
+            }
+        })
+        .await
+        .expect("worker did not finish");
+    }
+    fn finish(self) -> Result<Vec<String>> {
+        self.app.hub.control.disconnect()?;
+        self.worker.join().unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn click_with_both_edges_in_one_input_frame_is_sent_once() -> Result<()> {
+    let mut p = Preview::new()?;
+    let pos = pos2(420., 385.);
+    p.events(vec![button(pos, true), button(pos, false)]);
+    p.idle().await;
+    assert!(p.app.error.is_none(), "{:?}", p.app.error);
+    let lines = p.finish()?;
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("click left")).count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("press ")));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hold_releases_once_on_escape_focus_loss_exit_or_stream_change() -> Result<()> {
+    let mut p = Preview::new()?;
+    let pos = pos2(420., 385.);
+    for reason in ["exit", "lost focus", "new session", "escape"] {
+        p.events(vec![Event::PointerMoved(pos)]);
+        p.events(vec![button(pos, true)]);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if p.rx.try_iter().any(|l| l == "press left") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                p.events(vec![]);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no press for {reason}, {:?}", p.app.error));
+        match reason {
+            "exit" => p.events(vec![Event::PointerGone]),
+            "lost focus" => p.frame(vec![], false),
+            "new session" => {
+                p.app.hub.video.reset(false);
+                p.app.hub.video.publish(414, 736, vec![0; 414 * 736 * 3]);
+                p.events(vec![]);
+            }
+            _ => {
+                p.events(vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+                assert!(p.app.hub.control.paused());
+                assert!(!p.app.focus);
+            }
+        }
+        p.events(vec![button(pos, false)]);
+        p.idle().await;
+        assert!(p.app.pointer_down.is_none());
+        assert!(p.app.input.pending.is_none());
+        assert_eq!(
+            p.rx.try_iter().filter(|l| l == "release left").count(),
+            1,
+            "{reason}"
+        );
+    }
+    let lines = p.finish()?;
+    assert_eq!(lines.iter().filter(|l| *l == "press left").count(), 4);
+    assert!(!lines.iter().any(|l| l.starts_with("click ")), "{lines:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wheel_accumulates_subpixel_steps_and_drops_stale_or_modified_input() -> Result<()> {
+    let mut p = Preview::new()?;
+    let wheel = |dy, modifiers| Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0., dy),
+        modifiers,
+    };
+    p.events(vec![
+        wheel(100., Modifiers::CTRL),
+        wheel(-15., Modifiers::NONE),
+    ]);
+    p.events(vec![wheel(-18., Modifiers::NONE)]);
+    p.idle().await;
+    p.events(vec![wheel(-28., Modifiers::NONE)]);
+    p.events(vec![Event::PointerGone]);
+    p.events(vec![
+        Event::PointerMoved(pos2(420., 385.)),
+        wheel(-6., Modifiers::NONE),
+    ]);
+    p.idle().await;
+    p.events(vec![wheel(999., Modifiers::NONE)]);
+    p.idle().await;
+    let lines = p.finish()?;
+    let scrolls: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("scroll "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(scrolls, ["scroll 1 0", "scroll -6 0"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_size_change_does_not_disable_future_adaptation() -> Result<()> {
+    let mut app = desktop();
+    app.apply_size((2, 4), false);
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.poll();
+        if app.task.is_none() {
+            break;
+        }
+    }
+    assert!(app.error.is_some());
+    assert_eq!(app.hub.size(), (414, 736));
+    assert!(!app.manual_size_override);
+    app.tx
+        .send(Msg::Air(receiver::Event::ClientInfo {
+            model: "unrecognized".into(),
+        }))
+        .unwrap();
+    app.hub.video.publish(780, 1688, vec![0; 780 * 1688 * 3]);
+    app.poll();
+    app.maybe_auto_adapt();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.poll();
+        if app.task.is_none() {
+            break;
+        }
+    }
+    assert_eq!(app.hub.size(), (390, 844));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_error_clears_stale_device_and_secrets_stay_out_of_errors() -> Result<()> {
+    let mut p = Preview::new()?;
+    p.app.typing = "text in progress".into();
+    p.app.action("status", json!({}));
+    p.idle().await;
+    p.app.hub.control.disconnect()?;
+    let err = iphone_mcp_link::LinkError::NotConnected("host-private-token".into());
+    p.app.tx.send(Msg::Job(Err(err.into()))).unwrap();
+    p.app.poll();
+    assert!(p.app.device.is_none());
+    assert!(p.app.typing.is_empty());
+    let e = p.app.error.as_deref().unwrap();
+    assert!(!e.contains("host-private-token"));
+    assert!(e.contains("连接"));
+    p.finish()?;
+    Ok(())
+}
+
+pub(crate) fn headless_preview(hub: Hub) -> impl FnMut() -> u64 {
+    let mut app = desktop();
+    app.hub = hub;
+    app.manual_size_override = true;
+    move || {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1088., 748.))),
+            ..Default::default()
+        };
+        let _ = app.ctx.clone().run(input, |ctx| app.render(ctx));
+        app.seq
+    }
+}
+
+#[test]
+fn interrupted_text_keeps_only_the_unconfirmed_suffix() {
+    let mut app = desktop();
+    app.task = Some(Task::Type);
+    app.typing = "confirmed suffix".into();
+    app.typed.store(10, Ordering::Release);
+    app.tx
+        .send(Msg::Job(Err(anyhow::anyhow!("safety_hold"))))
+        .unwrap();
+    app.poll();
+    assert_eq!(app.typing, "suffix");
+    assert!(!app.refocus_text);
+    assert!(!app.error.unwrap().contains("suffix"));
+}
+
+#[test]
+fn reconnect_clears_receiver_warning_without_losing_a_board_error() {
+    let mut app = desktop();
+    app.error = Some("board".into());
+    app.tx
+        .send(Msg::Air(receiver::Event::Error("stream".into())))
+        .unwrap();
+    app.poll();
+    assert_eq!(app.receiver_error.as_deref(), Some("stream"));
+    app.tx.send(Msg::Air(receiver::Event::Connected)).unwrap();
+    app.poll();
+    assert!(app.receiver_error.is_none());
+    assert_eq!(app.error.as_deref(), Some("board"));
+}
+
+#[test]
+fn stop_fences_late_frames_and_events_before_async_shutdown() -> Result<()> {
+    let mut app = desktop();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    app.stop = Some(stop);
+    app.hub.video.reset(true);
+    app.hub.video.publish(180, 320, vec![100; 180 * 320 * 3]);
+    let epoch = app.hub.video.preview().0.unwrap().epoch;
+    assert!(app.hub.video.confirm(epoch));
+    let input = app.hub.control.input_epoch();
+    app.stop_air(false);
+    stopped.try_recv()?;
+    assert_ne!(app.hub.control.input_epoch(), input);
+    assert!(app.stopping);
+    assert!(app.hub.video.latest().is_err());
+    app.hub.video.clear();
+    app.hub.video.publish(180, 320, vec![90; 180 * 320 * 3]);
+    app.tx.send(Msg::Air(receiver::Event::Connected)).unwrap();
+    app.poll();
+    assert!(app.hub.video.preview().0.is_none());
+    assert!(!app.hub.video.input_allowed());
+    assert_eq!(app.air, "关闭中");
+    app.tx.send(Msg::Stopped(None)).unwrap();
+    app.poll();
+    assert!(!app.stopping);
+    assert!(app.stop.is_none());
+    Ok(())
+}

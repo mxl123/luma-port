@@ -17,9 +17,17 @@
 - **没有画面**。当前版本只接收 H.264 镜像，静音显示。HEVC、应用内的视频链接投送及受保护的视频播放均不支持。请用主屏幕确认镜像连接。
 - **检查断开行为**。在手机上停止镜像后，应用收到视频流结束事件就清空预览和 MCP 截图缓存。断网时识别连接中断需要等待网络超时，处理敏感内容前应主动停止镜像并确认预览已消失。
 
+## 画面不流畅时
+
+「操控 → 投屏画质」可选自动、高清、均衡、低延迟。后面三档分别请求最长边 1920、1440、1080 像素，帧率上限均为 60。实际分辨率和帧率由手机与网络决定。自动从均衡开始，根据持续活动时的到帧间隔调整下次协商档位。切换不会中断当前会话，请在手机停止镜像后重新投屏。
+
+「设备 → 连接诊断」提供解码、从解码完成到提交预览纹理的耗时，以及控制板发送到应答的耗时。手机画面静止时可能停止送帧，零帧率或大间隔不一定表示网络故障。请持续滚动无敏感信息的页面再看数据。下一步见[性能测试](performance.md)。
+
+收到第一张可解码画面后才确定使用哪个发送端的设备型号。未收到同一视频连接的有效型号时，按画面比例和已有配置推测尺寸。可在侧栏「设备尺寸与指针归零」中手动调整。
+
 ## 开发与验证
 
-接收任务有独立的 Tokio 运行时。Windows 优先使用系统 Media Foundation 的低延迟 H.264 解码器，通过内置 C++ 接口转换 NV12 并裁掉编码填充。无法初始化时回退到 OpenH264，macOS 使用 OpenH264。预览和视觉控制不经过 JPEG 转码或本地视频端口。网络协议由 [shairplay](https://github.com/metaneutrons/shairplay-rust) 提供，屏幕镜像仍是上游实验功能。打包前请关注上游的 [组件来源和许可说明](https://github.com/metaneutrons/shairplay-rust/blob/main/docs/fairplay-provenance.md)。
+接收任务有独立的 Tokio 运行时。macOS 优先通过 C 接口调用 VideoToolbox。Windows 优先通过 C++ 接口调用 Media Foundation，渲染优先使用 wgpu，初始化失败时尝试 OpenGL。可用进程环境变量 `LUMAPORT_RENDERER=gl` 调换 Windows 渲染器尝试顺序。两个平台共用 NV12 转 RGB 和裁剪逻辑。系统解码器启动或运行失败时尝试 OpenH264，必要时等下一个关键帧。预览和视觉控制不经过 JPEG 转码或本地视频端口。网络协议由 [shairplay](https://github.com/metaneutrons/shairplay-rust) 提供，屏幕镜像仍是上游实验功能。打包前请关注上游的 [组件来源和许可说明](https://github.com/metaneutrons/shairplay-rust/blob/main/docs/fairplay-provenance.md)。
 
 设置进程环境变量 `LUMAPORT_DIAGNOSTICS=1` 并将标准错误重定向到文件可记录连接、视频协商、解码后端、首帧和断开等阶段。诊断标记不包含手机画面、配对码或 MCP 地址。
 

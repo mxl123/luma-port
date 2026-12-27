@@ -1,6 +1,6 @@
 [package]
 name = "lumaport"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 description = "LumaPort · 映控"
@@ -14,7 +14,8 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts"] }
-jpeg-encoder = { version = "0.7", features = ["simd"] }
+turbojpeg = { version = "1.6", default-features = false, features = ["cmake"] }
+yuv = "0.8.23"
 fast_image_resize = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 openh264 = "0.9"
@@ -33,13 +34,21 @@ iphone-mcp-motion = { path = "vendor/tapveo/crates/iphone-mcp-motion" }
 iphone-mcp-action = { path = "vendor/tapveo/crates/iphone-mcp-action" }
 iphone-mcp-vision = { path = "vendor/tapveo/crates/iphone-mcp-vision" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
+
+[target.'cfg(windows)'.dependencies]
+# Keep the existing GL renderer available for older systems, but a Windows
+# desktop with a generic WGL driver still needs a working preview.
+eframe = { version = "0.33", default-features = false, features = ["wgpu"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "wgsl", "dx12", "vulkan"] }
+
 [profile.dev.package.iphone-mcp-vision]
 opt-level = 2
 
-[target.'cfg(any(windows, target_os = "macos"))'.build-dependencies]
+[build-dependencies]
 cc = "1"
-
-[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [profile.dev]

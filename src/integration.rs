@@ -17,9 +17,25 @@ const VERSION: &str = "2025-06-18";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn serve(check: impl FnOnce(Hub, u16) -> Result<()> + Send + 'static) -> Result<()> {
-    let dir = std::env::temp_dir()
-        .join(format!("lumaport-http-{}", rand::random::<u64>()))
-        .join("lumaport");
+    serve_with(false, check).await
+}
+
+async fn serve_with(
+    calibrated: bool,
+    check: impl FnOnce(Hub, u16) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lumaport-http-{}", rand::random::<u64>()));
+    let dir = root.join("lumaport");
+    if calibrated {
+        iphone_mcp_action::config::save_motion(
+            &dir,
+            &iphone_mcp_motion::MotionConfig {
+                calibrated: true,
+                screen: iphone_mcp_motion::Screen { w: 414., h: 736. },
+                ..Default::default()
+            },
+        )?;
+    }
     let hub = Hub::new(dir, (414, 736));
     let (ready, port) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(mcp::serve(hub.clone(), 0, TOKEN, move |p| {
@@ -28,6 +44,9 @@ async fn serve(check: impl FnOnce(Hub, u16) -> Result<()> + Send + 'static) -> R
     let port = tokio::time::timeout(TIMEOUT, port).await??;
     let result = tokio::task::spawn_blocking(move || check(hub, port)).await;
     task.abort();
+    if calibrated {
+        std::fs::remove_dir_all(root)?;
+    }
     result?
 }
 
@@ -240,6 +259,13 @@ async fn handshake_tools_and_access_boundaries() -> Result<()> {
 // Fixed test vector from Tapveo's protocol document. Reject any other reply.
 // This simulated board acknowledges commands immediately, without physical HID.
 fn board(hub: &Hub) -> Result<thread::JoinHandle<Result<Vec<String>>>> {
+    watched_board(hub, |_| {})
+}
+
+pub(crate) fn watched_board(
+    hub: &Hub,
+    on_command: impl Fn(&str) + Send + 'static,
+) -> Result<thread::JoinHandle<Result<Vec<String>>>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?.to_string();
     let video = hub.video.clone();
@@ -270,6 +296,7 @@ fn board(hub: &Hub) -> Result<thread::JoinHandle<Result<Vec<String>>>> {
             } else {
                 b"ok\n"
             };
+            on_command(command.trim_end());
             received.push(command.trim_end().to_owned());
             reader.get_mut().write_all(reply)?;
             if command.starts_with("click left") && video.latest().is_ok() {
@@ -539,4 +566,210 @@ async fn read_only_usb_status() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn observation_keeps_result_received_during_ack() -> Result<()> {
+    let video = crate::video::Video::new();
+    video.publish(180, 320, vec![16; 180 * 320 * 3]);
+    let before = video.latest()?;
+    // The phone already changed while the board was acknowledging the press.
+    // A static AirPlay sender need not send any more frames.
+    video.publish(180, 320, vec![192; 180 * 320 * 3]);
+    let (changed, f) = tokio::time::timeout(
+        Duration::from_millis(450),
+        video.change(850, 80, Some(before)),
+    )
+    .await
+    .context("waited for an unnecessary frame after the result arrived")??;
+    assert!(changed);
+    assert_eq!(f.seq, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observe_uses_press_baseline_and_requested_image_size() -> Result<()> {
+    serve(|hub, port| {
+        hub.video.publish(180, 320, vec![12; 180 * 320 * 3]);
+        let video = hub.video.clone();
+        let board = watched_board(&hub, move |line| {
+            if line.starts_with("move ") {
+                // Pointer motion arrived before the click. The board fixture
+                // sends the real (229) result 100 ms after clicking.
+                video.publish(180, 320, vec![136; 180 * 320 * 3]);
+            }
+        })?;
+        let mut c = Client::open(port)?;
+        c.initialize()?;
+        for args in [
+            json!({"x":100,"y":280,"observe":true,"max_side":127}),
+            json!({"x":100,"y":280,"observe":false,"max_side":256}),
+        ] {
+            assert_eq!(c.call("tap", args)?["isError"], true);
+        }
+        let result = c.ok(
+            "tap",
+            json!({"x":100,"y":280,"observe_region":[10,20,24,56]}),
+        )?;
+        assert!(
+            image(&result)?.get_pixel(10, 10)[0] > 210,
+            "returned pointer motion as the result"
+        );
+        hub.video.publish(180, 320, vec![12; 180 * 320 * 3]);
+        let small = c.ok(
+            "tap",
+            json!({"x":110,"y":260,"observe":true,"max_side":160}),
+        )?;
+        assert_eq!(image(&small)?.dimensions(), (90, 160));
+        assert_eq!(text(&small)?["result"]["changed"], true);
+        hub.control.disconnect()?;
+        let lines = board.join().unwrap()?;
+        assert_eq!(lines.iter().filter(|s| s.starts_with("click")).count(), 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_taps_need_local_consent_valid_calibration_and_an_unchanged_stream() -> Result<()> {
+    for calibrated in [true, false] {
+        serve_with(calibrated, move |hub, port| {
+            let board = board(&hub)?;
+            hub.control.set_fast(false)?;
+            hub.video.publish(180, 320, vec![128; 180 * 320 * 3]);
+            let mut client = Client::open(port)?;
+            client.initialize()?;
+            let args = json!({"x":180,"y":340,"fast":true,"observe":true,"max_side":256});
+            assert_eq!(client.call("tap", args.clone())?["isError"], true);
+            assert_eq!(hub.control.allow_mcp_estimates(true).is_ok(), calibrated);
+            let info = text(&client.ok("screen_info", json!({}))?)?;
+            assert_eq!(info["fast_taps_allowed"], calibrated);
+            if calibrated {
+                let result = client.ok("tap", args.clone())?;
+                assert_eq!(text(&result)?["result"]["action"]["mode"], "open_loop");
+                assert_eq!(image(&result)?.dimensions(), (144, 256));
+                hub.control.set_paused(true);
+                hub.control.set_paused(false);
+                assert_eq!(client.call("tap", args.clone())?["isError"], true);
+                hub.control.allow_mcp_estimates(true)?;
+                hub.video.publish(320, 180, vec![48; 180 * 320 * 3]);
+                hub.video.publish(180, 320, vec![48; 180 * 320 * 3]);
+                assert_eq!(client.call("tap", args.clone())?["isError"], true);
+                hub.control.allow_mcp_estimates(true)?;
+                hub.video.clear();
+                hub.video.publish(180, 320, vec![48; 180 * 320 * 3]);
+            }
+            assert_eq!(client.call("tap", args)?["isError"], true);
+            hub.control.disconnect()?;
+            let lines = board.join().unwrap()?;
+            assert_eq!(
+                lines.iter().filter(|l| l.starts_with("click")).count(),
+                usize::from(calibrated)
+            );
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fade_extends_settling_and_cache_tracks_geometry() -> Result<()> {
+    let video = crate::video::Video::new();
+    video.publish(180, 320, vec![0; 180 * 320 * 3]);
+    let first = video.latest()?;
+    let a = first.screenshot((414, 736), 160)?;
+    let b = first
+        .screenshot_cached((393, 852), 160)
+        .context("missing resized cache")?;
+    assert_eq!(a.data, b.data);
+    assert_ne!(a.meta["mapping_wh"], b.meta["mapping_wh"]);
+    assert!(first.screenshot_cached((414, 736), 256).is_none());
+    let source = video.clone();
+    video.publish(180, 320, vec![120; 180 * 320 * 3]);
+    let task = tokio::spawn(async move {
+        for n in 1..=6 {
+            tokio::time::sleep(Duration::from_millis(21)).await;
+            source.publish(180, 320, vec![120 + n * 4; 180 * 320 * 3]);
+        }
+    });
+    let (changed, frame) = video.change(850, 80, Some(first)).await?;
+    task.await?;
+    assert!(changed);
+    assert_eq!(frame.rgb.get_pixel(0, 0)[0], 144);
+    Ok(())
+}
+
+mod stream;
+
+/// Include the HTTP client, command, wait, JPEG, response and JSON parse.
+/// The shared loopback fixture publishes a complete result 100 ms after ACK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "synthetic click-to-result latency"]
+async fn feedback_latency() -> Result<()> {
+    serve(|hub, port| {
+        let worker = board(&hub)?;
+        let mut client = Client::open(port)?;
+        client.initialize()?;
+        for region in [false, true] {
+            let mut samples = Vec::with_capacity(12);
+            for i in 0..13 {
+                hub.video.publish(180, 320, vec![20; 180 * 320 * 3]);
+                let mut args =
+                    json!({"x": if i % 2 == 0 {120} else {210}, "y":310, "observe":true});
+                if region {
+                    args["observe_region"] = json!([264, 130, 125, 90]);
+                }
+                let t = Instant::now();
+                let result = client.ok("tap", args)?;
+                let elapsed = t.elapsed();
+                // Check pixels after timing, every time. A stale or missing
+                // image must fail the run instead of lowering the percentile.
+                assert_eq!(text(&result)?["result"]["changed"], true);
+                let rgb = image(&result)?;
+                assert!(rgb.get_pixel(140, 70)[0] > 215);
+                if i > 0 {
+                    samples.push(elapsed);
+                }
+            }
+            report(
+                if region {
+                    "tap observed region"
+                } else {
+                    "tap observed screen"
+                },
+                samples,
+            );
+        }
+        hub.control.disconnect()?;
+        let commands = worker.join().unwrap()?;
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|s| s.starts_with("click left"))
+                .count(),
+            26
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn rotate_back_invalidates_old_screenshot_and_pending_approval() -> Result<()> {
+    let video = crate::video::Video::new();
+    video.reset(true);
+    video.publish(180, 320, vec![16; 180 * 320 * 3]);
+    let old = video.preview().0.unwrap().epoch;
+    video.publish(320, 180, vec![16; 180 * 320 * 3]);
+    assert!(!video.confirm(old));
+    let current = video.preview().0.unwrap().epoch;
+    assert!(video.confirm(current));
+    let before = video.latest()?;
+    video.publish(180, 320, vec![32; 180 * 320 * 3]);
+    video.publish(320, 180, vec![240; 180 * 320 * 3]);
+    assert!(video.input_allowed());
+    assert_ne!(before.epoch, video.latest()?.epoch);
+    assert!(video.change(150, 20, Some(before)).await.is_err());
+    Ok(())
 }

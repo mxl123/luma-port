@@ -15,6 +15,8 @@ pub struct Settings {
     pub size: Size,
     pub address: String,
     pub board_key: String,
+    #[serde(default)]
+    pub quality: crate::receiver::QualityMode,
 }
 
 pub fn secret() -> String {
@@ -22,11 +24,25 @@ pub fn secret() -> String {
 }
 
 impl Settings {
-    pub fn dir() -> PathBuf {
-        std::env::home_dir()
-            .expect("user profile")
+    pub fn dir() -> Result<PathBuf> {
+        Ok(std::env::home_dir()
+            .context("无法找到用户目录")?
             .join(".config")
-            .join("lumaport")
+            .join("lumaport"))
+    }
+
+    /// Lock a stable file, not settings.json (atomically replaced on save).
+    /// The OS releases the lock on exit, including abnormal termination.
+    pub fn claim(dir: &Path) -> Result<fs::File> {
+        fs::create_dir_all(dir)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("desktop.lock"))?;
+        file.try_lock()?;
+        Ok(file)
     }
 
     pub fn create(dir: &Path) -> Self {
@@ -37,6 +53,7 @@ impl Settings {
             size: crate::control::default_size(dir),
             address: "iphone-mcp.local:7777".into(),
             board_key: String::new(),
+            quality: Default::default(),
         }
     }
 
@@ -51,6 +68,8 @@ impl Settings {
         ensure!(
             s.mcp_key.len() == 32
                 && s.mcp_key.bytes().all(|b| b.is_ascii_hexdigit())
+                && s.pin.len() == 4
+                && s.pin.bytes().all(|b| b.is_ascii_digit())
                 && s.port > 1024
                 && (100..=4096).contains(&s.size.0)
                 && (s.size.0..=4096).contains(&s.size.1),
@@ -60,23 +79,180 @@ impl Settings {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
-        fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!(".{}.tmp", secret()));
-        let mut opts = fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.write(true).create_new(true).open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(self)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, dir.join("settings.json"))?;
-        Ok(())
+        atomic_write(dir, "settings.json", &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/mcp/{}", self.port, self.mcp_key)
+    }
+}
+
+/// Settings and motion profiles must never be visible half-written.
+pub fn atomic_write(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.tmp", secret()));
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dir.join(filename))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+/// Serialize saves and drain the queue on exit. Writing the board key and
+/// configuring Wi-Fi share this ordering, including on slow disks.
+pub struct Writer {
+    sender: Option<std::sync::mpsc::Sender<WriteRequest>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct WriteRequest {
+    settings: Settings,
+    receipt: Option<std::sync::mpsc::Sender<Result<()>>>,
+}
+
+impl Writer {
+    pub fn start(dir: PathBuf, report: impl Fn(String) + Send + 'static) -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::channel::<WriteRequest>();
+        let thread = std::thread::Builder::new()
+            .name("lumaport-settings".into())
+            .spawn(move || {
+                for request in receiver {
+                    let result = request.settings.save(&dir);
+                    if let Some(receipt) = request.receipt {
+                        let _ = receipt.send(result);
+                    } else if let Err(err) = result {
+                        report(format!("未能保存设置。{err:#}"));
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn save(&self, settings: &Settings) -> Result<()> {
+        self.enqueue(settings, None)
+    }
+
+    /// Submit on the desktop thread. Wait for durability on the maintenance
+    /// worker before changing the only copy of the key on the board.
+    pub fn save_with_receipt(
+        &self,
+        settings: &Settings,
+    ) -> Result<std::sync::mpsc::Receiver<Result<()>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.enqueue(settings, Some(tx))?;
+        Ok(rx)
+    }
+
+    fn enqueue(
+        &self,
+        settings: &Settings,
+        receipt: Option<std::sync::mpsc::Sender<Result<()>>>,
+    ) -> Result<()> {
+        self.sender
+            .as_ref()
+            .context("设置已关闭")?
+            .send(WriteRequest {
+                settings: settings.clone(),
+                receipt,
+            })
+            .map_err(|_| anyhow::anyhow!("设置写入任务已停止"))
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receiver::QualityMode;
+
+    #[test]
+    fn failed_replace_leaves_the_destination_untouched_and_reports_the_failure() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("luma-failed-save-{}", secret()));
+        fs::create_dir_all(dir.join("settings.json"))?;
+        let writer = Writer::start(dir.clone(), |_| panic!("expected receipt"))?;
+        let result = writer.save_with_receipt(&Settings::create(&dir))?.recv()?;
+        assert!(result.is_err());
+        drop(writer);
+        assert!(dir.join("settings.json").is_dir());
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_desktop_per_settings_directory_even_during_atomic_saves() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("luma-instance-{}", secret()));
+        let owner = Settings::claim(&dir)?;
+        let mut settings = Settings::load(&dir)?;
+        settings.quality = QualityMode::High;
+        settings.save(&dir)?;
+        let conflict = Settings::claim(&dir).unwrap_err();
+        assert!(matches!(
+            conflict.downcast_ref(),
+            Some(fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        let next = Settings::claim(&dir)?;
+        assert_eq!(Settings::load(&dir)?.mcp_key, settings.mcp_key);
+        drop(next);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_preserve_pairing_and_flush_last_selection() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("luma-settings-{}", secret()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("settings.json");
+        let created = Settings::create(&dir);
+        let mut legacy = serde_json::to_value(&created)?;
+        legacy.as_object_mut().unwrap().remove("quality");
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        let mut settings = Settings::load(&dir)?;
+        assert_eq!(settings.quality, QualityMode::Auto);
+        let writer = Writer::start(dir.clone(), |msg| panic!("{msg}"))?;
+        settings.quality = QualityMode::High;
+        writer.save(&settings)?;
+        settings.board_key = secret();
+        writer.save_with_receipt(&settings)?.recv()??;
+        assert_eq!(Settings::load(&dir)?.board_key, settings.board_key);
+        settings.quality = QualityMode::Smooth;
+        writer.save(&settings)?;
+        drop(writer);
+        let saved = Settings::load(&dir)?;
+        assert_eq!(saved.quality, QualityMode::Smooth);
+        assert_eq!(saved.pin, created.pin);
+        assert_eq!(saved.mcp_key, created.mcp_key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

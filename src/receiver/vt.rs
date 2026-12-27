@@ -1,18 +1,11 @@
-//! Synchronous macOS VideoToolbox H.264 hardware decoder for one Annex B access unit per call.
-//! The decoder owns its output buffer until the next mutable call or drop.
+//! Synchronous macOS VideoToolbox H.264 hardware decoder for one complete access unit per call.
+use super::{nv12::Output, Picture};
 use std::{ffi::c_void, io, ptr::NonNull};
-
-#[repr(C)]
-#[derive(Default)]
-struct VtFrame {
-    pixels: *const u8,
-    width: u32,
-    height: u32,
-}
 
 unsafe extern "C" {
     fn vt_create(annex_b: *const u8, len: u32, out: *mut *mut c_void) -> i32;
-    fn vt_decode(dec: *mut c_void, annex_b: *const u8, len: u32, frame: *mut VtFrame) -> i32;
+    fn vt_decode(dec: *mut c_void, data: *const u8, len: u32, avcc: i32, frame: *mut c_void)
+        -> i32;
     fn vt_close(dec: *mut c_void);
 }
 
@@ -33,18 +26,6 @@ fn check(status: i32) -> io::Result<()> {
     Ok(())
 }
 
-pub struct Frame<'a> {
-    w: usize,
-    h: usize,
-    rgb: &'a [u8],
-}
-
-impl Frame<'_> {
-    pub fn into_rgb(self) -> super::Picture {
-        (self.w as u32, self.h as u32, self.rgb.to_vec())
-    }
-}
-
 impl Decoder {
     pub fn new(config: &[u8]) -> io::Result<Self> {
         if config.is_empty() || config.len() > 1024 * 1024 {
@@ -58,31 +39,32 @@ impl Decoder {
         Ok(Self { raw })
     }
 
-    pub fn decode(&mut self, data: &[u8]) -> io::Result<Option<Frame<'_>>> {
+    pub fn decode(&mut self, data: &[u8]) -> io::Result<Option<Picture>> {
+        self.submit(data, false)
+    }
+
+    pub fn decode_avcc(&mut self, data: &[u8]) -> io::Result<Option<Picture>> {
+        self.submit(data, true)
+    }
+
+    fn submit(&mut self, data: &[u8], avcc: bool) -> io::Result<Option<Picture>> {
         if data.is_empty() || data.len() > 16 * 1024 * 1024 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut raw = VtFrame::default();
-        // SAFETY: vt_decode borrows data for the duration of this call and
-        // writes output into the decoder-owned RGB buffer.
-        check(unsafe {
+        let mut output = Output::default();
+        // SAFETY: decode reads the access unit and writes only to this
+        // exclusive slot while the native pixel planes are locked.
+        let status = unsafe {
             vt_decode(
                 self.raw.as_ptr(),
                 data.as_ptr(),
                 data.len() as u32,
-                &mut raw,
+                i32::from(avcc),
+                output.as_ptr(),
             )
-        })?;
-        if raw.pixels.is_null() {
-            return Ok(None);
-        }
-        let (w, h) = (raw.width as usize, raw.height as usize);
-        if !(2..=4096).contains(&w) || !(2..=4096).contains(&h) || w * h > 4096 * 2160 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        // SAFETY: vt_decode populated exactly w * h * 3 bytes of RGB data.
-        let rgb = unsafe { std::slice::from_raw_parts(raw.pixels, w * h * 3) };
-        Ok(Some(Frame { w, h, rgb }))
+        };
+        check(status)?;
+        Ok(output.0)
     }
 }
 

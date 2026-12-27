@@ -10,7 +10,7 @@ fn output() -> (Arc<Output>, mpsc::Receiver<Event>, mpsc::Receiver<Image>) {
     (
         Arc::new(Output {
             status: Arc::new(move |event| events.send(event).unwrap()),
-            frame: Arc::new(move |w, h, bytes, _| frames.send((w, h, bytes)).unwrap()),
+            frame: Arc::new(move |w, h, bytes, _, _| frames.send((w, h, bytes)).unwrap()),
             active: Arc::default(),
         }),
         rx,
@@ -87,6 +87,11 @@ fn advertises_mirroring_and_pin_prompt() {
 #[test]
 fn adaptive_display_steps_down_and_recovers_with_hysteresis() {
     let adaptive = AdaptiveDisplay::new(QualityMode::Auto);
+    assert_eq!(adaptive.tier(), QualityTier::Balanced);
+    assert_eq!(adaptive.display_config().get(), (1440, 1440, 60));
+    for _ in 0..12 {
+        adaptive.observe_network(NetworkHealth::Good, true);
+    }
     assert_eq!(adaptive.tier(), QualityTier::High);
     assert_eq!(adaptive.display_config().get(), (1920, 1920, 60));
 
@@ -104,7 +109,7 @@ fn adaptive_display_steps_down_and_recovers_with_hysteresis() {
         adaptive.observe_network(NetworkHealth::Poor, true),
         Some(QualityTier::Balanced)
     );
-    assert_eq!(adaptive.display_config().get(), (1920, 1440, 45));
+    assert_eq!(adaptive.display_config().get(), (1440, 1440, 60));
 
     // 4 more step Balanced -> Smooth.
     for _ in 0..3 {
@@ -114,7 +119,7 @@ fn adaptive_display_steps_down_and_recovers_with_hysteresis() {
         adaptive.observe_network(NetworkHealth::Poor, true),
         Some(QualityTier::Smooth)
     );
-    assert_eq!(adaptive.display_config().get(), (1280, 1080, 30));
+    assert_eq!(adaptive.display_config().get(), (1080, 1080, 60));
 
     // 12 consecutive active good windows recover Smooth -> Balanced.
     for _ in 0..11 {
@@ -124,7 +129,7 @@ fn adaptive_display_steps_down_and_recovers_with_hysteresis() {
         adaptive.observe_network(NetworkHealth::Good, true),
         Some(QualityTier::Balanced)
     );
-    assert_eq!(adaptive.display_config().get(), (1920, 1440, 45));
+    assert_eq!(adaptive.display_config().get(), (1440, 1440, 60));
 
     // Manual override pins the tier and ignores auto observations.
     adaptive.set_mode(QualityMode::High);
@@ -171,34 +176,7 @@ fn picture(w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
     let yuv = YUVBuffer::from_vec(pixels, w, h);
     let mut encoder = Encoder::new().unwrap();
     let stream = encoder.encode(&yuv).unwrap();
-    let mut cfg = Vec::new();
-    let mut data = Vec::new();
-    for i in 0..stream.num_layers() {
-        let layer = stream.layer(i).unwrap();
-        for j in 0..layer.nal_count() {
-            let unit = layer.nal_unit(j).unwrap();
-            let nal = unit
-                .strip_prefix(&[0, 0, 0, 1])
-                .or_else(|| unit.strip_prefix(&[0, 0, 1]))
-                .unwrap();
-            match nal[0] & 31 {
-                7 | 8 => {
-                    if nal[0] & 31 == 7 {
-                        cfg.extend([1, nal[1], nal[2], nal[3], 255, 225]);
-                    } else {
-                        cfg.push(1);
-                    }
-                    cfg.extend((nal.len() as u16).to_be_bytes());
-                    cfg.extend(nal);
-                }
-                _ => {
-                    data.extend((nal.len() as u32).to_be_bytes());
-                    data.extend(nal);
-                }
-            }
-        }
-    }
-    (cfg, data)
+    test_stream::avcc_picture(&stream)
 }
 
 fn send(session: &mut dyn VideoSession, w: usize, h: usize) {
@@ -210,6 +188,32 @@ fn send(session: &mut dyn VideoSession, w: usize, h: usize) {
             payload: bytes.into(),
         });
     }
+}
+
+#[test]
+fn only_the_sender_with_a_live_picture_can_choose_the_profile() {
+    let (out, events, _images) = output();
+    let mut first = out.video_init_with_model(Some("iPhone17,2"));
+    let mut second = out.video_init_with_model(Some("iPhone12,1"));
+    assert_eq!(events.try_recv().unwrap(), Event::WaitingVideo);
+    assert_eq!(events.try_recv().unwrap(), Event::WaitingVideo);
+    assert!(events.try_recv().is_err());
+    send(&mut *first, 128, 224);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::ClientInfo {
+            model: "iPhone17,2".into()
+        }
+    );
+    assert_eq!(events.try_recv().unwrap(), Event::Connected);
+    out.on_pin_prompt();
+    out.on_client_info("iPhone12,1", "another phone");
+    send(&mut *second, 144, 144);
+    assert!(events.try_recv().is_err());
+    first.on_video_end();
+    assert_eq!(events.try_recv().unwrap(), Event::Disconnected);
+    send(&mut *second, 144, 144);
+    assert!(events.try_recv().is_err());
 }
 
 #[test]
@@ -351,4 +355,103 @@ fn moving_red_cursor_leaves_no_trails_across_predictive_frames() {
             "frame {i} has {area} red pixels instead of 24x24"
         );
     }
+}
+
+#[test]
+fn software_matches_limited_range_for_aligned_and_unaligned_streams() -> Result<()> {
+    for (w, h) in [(144, 128), (322, 542), (886, 1920)] {
+        let (headers, data) = picture(w, h);
+        let mut params = Vec::new();
+        let width = config(&headers, &mut params).unwrap();
+        let mut access = Vec::new();
+        payload(&data, width, &mut access).unwrap();
+        let mut decoder = VideoDecoder::software(&params)?;
+        let (dw, dh, actual) = decoder.picture(&access)?.unwrap();
+        assert_eq!((dw as usize, dh as usize), (w, h));
+        let mut reference = Decoder::new()?;
+        reference.decode(&params)?;
+        let frame = reference.decode(&access)?.unwrap();
+        let mut expected = vec![0; w * h * 3];
+        frame.write_rgb8(&mut expected);
+        assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2));
+        assert!(actual[0] < 10 && actual[3 * w * (h * 3 / 4) + w] > 245);
+    }
+    Ok(())
+}
+
+#[test]
+fn avcc_shortcut_checks_every_unit_and_excludes_metadata() {
+    let data = [0, 0, 0, 2, 0x65, 45, 0, 0, 0, 1, 0x41];
+    assert!(plain_avcc(&data));
+    for n in 0..data.len() {
+        assert_eq!(plain_avcc(&data[..n]), n == 6);
+    }
+    let mut malformed = data;
+    malformed[9] = 0;
+    assert!(!plain_avcc(&malformed));
+    malformed = data;
+    malformed[10] = 0x67;
+    assert!(!plain_avcc(&malformed));
+    assert!(!plain_avcc(&[0xff; 16]));
+}
+
+#[test]
+fn failed_native_decoder_resumes_on_idr_and_never_reuses_the_old_picture() -> Result<()> {
+    let (out, events, pictures) = output();
+    let mut stream = Stream::new((*out).clone());
+    let (cfg, keyframe) = picture(144, 256);
+    stream.packet(PacketKind::AvcC, &cfg)?;
+    stream.decoder = Some(VideoDecoder::BrokenNative);
+    stream.packet(PacketKind::Payload, &keyframe)?;
+    assert_eq!(events.try_recv()?, Event::Connected);
+    assert_eq!(pictures.try_recv()?.2.len(), 144 * 256 * 3);
+    assert!(matches!(stream.decoder, Some(VideoDecoder::Software(_))));
+    // Simulate device loss on a dependent picture. No predictive decoding
+    // may continue on the new software session until the next IDR.
+    stream.decoder = Some(VideoDecoder::BrokenNative);
+    for _ in 0..2 {
+        stream.on_video(VideoPacket {
+            kind: PacketKind::Payload,
+            timestamp: 1,
+            payload: vec![0, 0, 0, 1, 0x41].into(),
+        });
+    }
+    assert!(stream.await_idr);
+    assert_eq!(events.try_recv()?, Event::Disconnected);
+    assert!(matches!(events.try_recv()?, Event::Error(_)));
+    assert!(pictures.try_recv().is_err());
+    stream.packet(PacketKind::Payload, &keyframe)?;
+    assert_eq!(events.try_recv()?, Event::Connected);
+    assert_eq!(pictures.try_recv()?.2.len(), 144 * 256 * 3);
+    assert!(!stream.await_idr);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_length_prefixed_and_annex_b_pictures_match() -> Result<()> {
+    let (cfg, data) = picture(322, 542);
+    let mut params = Vec::new();
+    assert_eq!(config(&cfg, &mut params), Some(4));
+    let mut slices = vec![];
+    let mut source = data.as_slice();
+    while !source.is_empty() {
+        let (nal, rest) = take_nal(source, 4).unwrap();
+        if matches!(nal[0] & 31, 1..=5) {
+            slices.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            slices.extend_from_slice(nal);
+        }
+        source = rest;
+    }
+    assert!(plain_avcc(&slices));
+    let mut normalized = vec![];
+    payload(&slices, 4, &mut normalized).unwrap();
+    let mut native = vt::Decoder::new(&params)?;
+    let first = native
+        .decode(&normalized)?
+        .context("missing Annex B frame")?;
+    let second = native.decode_avcc(&slices)?.context("missing AVCC frame")?;
+    assert_eq!((first.0, first.1), (322, 542));
+    assert!(first == second);
+    Ok(())
 }

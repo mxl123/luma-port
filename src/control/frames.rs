@@ -25,11 +25,20 @@ struct Stream {
     visual: bool,
 }
 
+/// A tap can move the cursor for many frames before the click. Pin the
+/// observation to the last frame just before the actual command write.
+pub(super) struct Observation {
+    pub video: crate::Video,
+    pub frame: Arc<crate::video::Frame>,
+}
+
 pub(super) struct Guard {
     latest: FrameReader,
     epoch: Arc<AtomicU64>,
     admitted: AtomicU64,
     stream: Mutex<Option<Stream>>,
+    gesture: Mutex<Option<Arc<super::Gesture>>>,
+    observation: Mutex<Option<Observation>>,
 }
 
 impl Guard {
@@ -39,6 +48,8 @@ impl Guard {
             epoch,
             admitted: AtomicU64::new(0),
             stream: Mutex::new(None),
+            gesture: Mutex::new(None),
+            observation: Mutex::new(None),
         })
     }
 
@@ -46,12 +57,23 @@ impl Guard {
         self.admitted.swap(epoch, SeqCst) != epoch
     }
 
-    fn check(&self) -> Result<()> {
+    pub(super) fn observe(&self, value: Option<Observation>) -> Option<Observation> {
+        std::mem::replace(&mut *self.observation.lock().unwrap(), value)
+    }
+
+    pub(super) fn set_gesture(&self, gesture: Option<Arc<super::Gesture>>) {
+        *self.gesture.lock().unwrap() = gesture;
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
         let current = self.epoch.load(SeqCst);
         ensure!(
             current & 1 == 0 && current == self.admitted.load(SeqCst),
             "safety_hold: 操作已被中断"
         );
+        if let Some(gesture) = self.gesture.lock().unwrap().as_ref() {
+            gesture.check(&self.latest)?;
+        }
         Ok(())
     }
 
@@ -62,12 +84,10 @@ impl Guard {
             Some("status" | "release" | "releaseall") => return Ok(()),
             Some("press" | "click") => {
                 let stream = *self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
-                if let Some(s) = stream.filter(|s| s.visual) {
+                if let Some(s) = stream {
                     let (frame, _) = self.read()?;
-                    ensure!(
-                        frame.age() <= Duration::from_millis(800),
-                        "投屏画面过期，已取消按下操作"
-                    );
+                    let max_age = Duration::from_millis(if s.visual { 800 } else { 1500 });
+                    ensure!(frame.age() <= max_age, "投屏画面过期，已取消按下操作");
                     ensure!(
                         !ScreenMap::detect(&frame.image, s.screen.w, s.screen.h).landscape(),
                         "屏幕方向已变化，已取消按下操作"
@@ -75,6 +95,17 @@ impl Guard {
                 }
             }
             _ => {}
+        }
+        if let Some(obs) = self.observation.lock().unwrap().as_mut() {
+            let latest = obs.video.latest()?;
+            ensure!(
+                latest.epoch == obs.frame.epoch
+                    && latest.rgb.dimensions() == obs.frame.rgb.dimensions(),
+                "投屏已变化，已取消点击"
+            );
+            if line.starts_with("click ") {
+                obs.frame = latest;
+            }
         }
         self.check()
     }
@@ -147,6 +178,10 @@ impl FrameSource for SharedFrames {
 
     fn latest_with_generation(&mut self) -> Result<(Frame, Option<u64>)> {
         self.0.read()
+    }
+
+    fn session_bound(&self) -> bool {
+        true
     }
 
     fn describe(&self) -> String {

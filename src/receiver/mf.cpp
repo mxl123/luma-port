@@ -26,10 +26,7 @@ using Microsoft::WRL::ComPtr;
             return status_;                                                                                  \
         }                                                                                                    \
     } while (0)
-struct Frame {
-    const BYTE *pixels;
-    DWORD width, height;
-};
+#include "nv12.h"
 struct Decoder {
     // Delay-load the platform so a machine without Media Feature Pack can
     // still run the application and fall back to the bundled software codec.
@@ -45,14 +42,11 @@ struct Decoder {
     bool started = false;
     UINT32 width = 0, height = 0, stride = 0, rows = 0, left = 0, top = 0;
     LONGLONG ts = 0;
-    BYTE *rgb = nullptr;
     ~Decoder() {
         if (mft)
             mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         output.Reset();
         mft.Reset();
-        if (rgb)
-            HeapFree(GetProcessHeap(), 0, rgb);
         if (started)
             shutdown();
         if (platform)
@@ -139,32 +133,11 @@ struct Decoder {
             CHECK(makeSample(&output));
             CHECK(makeBuffer(info.cbSize, &mem));
             CHECK(output->AddBuffer(mem.Get()));
-            if (rgb)
-                HeapFree(GetProcessHeap(), 0, rgb);
-            rgb = static_cast<BYTE *>(HeapAlloc(GetProcessHeap(), 0, width * height * 3));
-            ready = rgb != nullptr;
-            return ready ? S_OK : E_OUTOFMEMORY;
+            ready = true;
+            return S_OK;
         }
     }
-    static BYTE sat(int v) { return (BYTE)(v < 0 ? 0 : v > 255 ? 255 : v); }
-    // BT.601 limited range, matching the bundled OpenH264 conversion.
-    void convert(const BYTE *nv12) {
-        for (UINT32 y = 0; y < height; ++y) {
-            auto yy = nv12 + (y + top) * stride + left;
-            auto uv = nv12 + (rows + (y + top) / 2) * stride + left;
-            auto dest = rgb + y * width * 3;
-            for (UINT32 x = 0; x < width; x += 2) {
-                int u = (int)uv[x] - 128, v = (int)uv[x + 1] - 128;
-                for (unsigned k = 0; k < 2; ++k) {
-                    int l = 298 * ((int)yy[x + k] - 16) + 128;
-                    *dest++ = sat((l + 409 * v) >> 8);
-                    *dest++ = sat((l - 100 * u - 208 * v) >> 8);
-                    *dest++ = sat((l + 516 * u) >> 8);
-                }
-            }
-        }
-    }
-    HRESULT read(Frame *frame) {
+    HRESULT read(void *frame) {
         for (int attempts = 0; attempts < 16; ++attempts) {
             MFT_OUTPUT_DATA_BUFFER b = {};
             b.pSample = output.Get();
@@ -175,7 +148,7 @@ struct Decoder {
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
                 return S_OK;
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                *frame = {};
+                luma_clear_picture(frame);
                 CHECK(select_type());
                 continue;
             }
@@ -186,8 +159,10 @@ struct Decoder {
             DWORD used = 0;
             CHECK(buf->Lock(&bytes, nullptr, &used));
             bool valid = used >= stride * rows * 3 / 2;
-            if (valid)
-                convert(bytes);
+            if (valid) {
+                valid = luma_store_nv12(frame, bytes + top * stride + left, stride,
+                    bytes + (rows + top / 2) * stride + left, stride, width, height) != 0;
+            }
             CHECK(buf->Unlock());
             // The inbox MFT requires a fresh sample length and attributes
             // for each output. Reuse its backing allocation across frames.
@@ -195,12 +170,11 @@ struct Decoder {
             CHECK(output->DeleteAllItems());
             if (!valid)
                 return MF_E_BUFFERTOOSMALL;
-            *frame = Frame{rgb, width, height};
         }
         return E_FAIL;
     }
-    HRESULT feed(const BYTE *data, DWORD len, Frame *frame) {
-        *frame = {};
+    HRESULT feed(const BYTE *data, DWORD len, void *frame) {
+        luma_clear_picture(frame);
         if (!ready)
             return MF_E_INVALIDMEDIATYPE;
         ComPtr<IMFSample> s;
@@ -240,7 +214,7 @@ extern "C" HRESULT mf_create(Decoder **result) {
         *result = d;
     return hr;
 }
-extern "C" HRESULT mf_decode(Decoder *d, const BYTE *data, DWORD len, Frame *frame) {
+extern "C" HRESULT mf_decode(Decoder *d, const BYTE *data, DWORD len, void *frame) {
     return d->feed(data, len, frame);
 }
 extern "C" void mf_close(Decoder *d) {

@@ -1,18 +1,10 @@
 //! Synchronous Windows H.264 decoder for one Annex B access unit per call.
-//! The decoder owns its output until the next mutable call or drop.
+use super::{nv12::Output, Picture};
 use std::{ffi::c_void, io, ptr::NonNull};
-
-#[repr(C)]
-#[derive(Default)]
-struct RawFrame {
-    pixels: *const u8,
-    width: u32,
-    height: u32,
-}
 
 unsafe extern "C" {
     fn mf_create(out: *mut *mut c_void) -> i32;
-    fn mf_decode(dec: *mut c_void, data: *const u8, len: u32, frame: *mut RawFrame) -> i32;
+    fn mf_decode(dec: *mut c_void, data: *const u8, len: u32, frame: *mut c_void) -> i32;
     fn mf_close(dec: *mut c_void);
 }
 
@@ -35,18 +27,6 @@ fn check(hr: i32) -> io::Result<()> {
     Ok(())
 }
 
-pub struct Frame<'a> {
-    w: usize,
-    h: usize,
-    rgb: &'a [u8],
-}
-
-impl Frame<'_> {
-    pub fn into_rgb(self) -> super::Picture {
-        (self.w as u32, self.h as u32, self.rgb.to_vec())
-    }
-}
-
 impl Decoder {
     pub fn new() -> io::Result<Self> {
         let mut raw = std::ptr::null_mut();
@@ -59,7 +39,7 @@ impl Decoder {
         })
     }
 
-    pub fn decode(&mut self, data: &[u8]) -> io::Result<Option<Frame<'_>>> {
+    pub fn decode(&mut self, data: &[u8]) -> io::Result<Option<Picture>> {
         if data.is_empty() || data.len() > 16 * 1024 * 1024 {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -81,29 +61,20 @@ impl Decoder {
             self.headers.extend_from_slice(data);
             &self.headers
         };
-        let mut raw = RawFrame::default();
-        // SAFETY: the transform copies packet before returning and writes raw
-        // only for this call. The borrowed frame prevents another call.
-        let hr = unsafe {
+        let mut output = Output::default();
+        // SAFETY: decode reads the access unit and writes only to this
+        // exclusive slot while the native pixel planes are locked.
+        let status = unsafe {
             mf_decode(
                 self.raw.as_ptr(),
                 packet.as_ptr(),
                 packet.len() as u32,
-                &mut raw,
+                output.as_ptr(),
             )
         };
         self.headers.clear();
-        check(hr)?;
-        if raw.pixels.is_null() {
-            return Ok(None);
-        }
-        let (w, h) = (raw.width as usize, raw.height as usize);
-        if !(2..=4096).contains(&w) || !(2..=4096).contains(&h) || w * h > 4096 * 2160 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        // SAFETY: the native decoder has initialized exactly w*h RGB triples.
-        let rgb = unsafe { std::slice::from_raw_parts(raw.pixels, w * h * 3) };
-        Ok(Some(Frame { w, h, rgb }))
+        check(status)?;
+        Ok(output.0)
     }
 }
 

@@ -3,13 +3,15 @@
 //! so a delayed tap cannot run unexpectedly on a later screen.
 
 mod frames;
+mod gesture;
+pub use gesture::Gesture;
 mod profile;
 
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering::SeqCst},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        Arc, Mutex, MutexGuard, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -80,12 +82,23 @@ struct State {
 #[derive(Clone)]
 pub struct Control {
     state: Arc<Mutex<State>>,
+    link_loss: Arc<AtomicBool>,
+    pub(crate) timings: crate::metrics::History,
     // Odd = paused. Incrementing on *both* transitions means even a quick
     // pause/resume invalidates an old gesture that is still waiting for I/O.
     epoch: Arc<AtomicU64>,
     dir: PathBuf,
+    dimensions: Arc<RwLock<crate::Size>>,
     latest: FrameReader,
     input_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    estimate_grant: Arc<Mutex<Option<EstimateGrant>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EstimateGrant {
+    input_epoch: u64,
+    stream: u64,
+    dimensions: crate::Size,
 }
 
 impl Control {
@@ -95,16 +108,37 @@ impl Control {
     ) -> Self {
         Self {
             state: Arc::default(),
+            link_loss: Arc::default(),
+            timings: Default::default(),
             epoch: Arc::default(),
             dir: config_dir,
+            dimensions: Arc::new(RwLock::new((430, 932))),
             latest: Arc::new(latest),
             input_allowed: Arc::new(|| true),
+            estimate_grant: Arc::default(),
         }
+    }
+
+    pub fn with_screen(self, size: crate::Size) -> Self {
+        *self.dimensions.write().unwrap() = size;
+        self
+    }
+
+    pub fn size(&self) -> crate::Size {
+        *self.dimensions.read().unwrap()
     }
 
     pub fn with_input_gate(mut self, gate: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.input_allowed = Arc::new(gate);
         self
+    }
+
+    pub fn input_epoch(&self) -> u64 {
+        self.epoch.load(SeqCst)
+    }
+
+    pub fn interrupt(&self) {
+        self.epoch.fetch_add(2, SeqCst);
     }
 
     pub fn paused(&self) -> bool {
@@ -145,6 +179,77 @@ impl Control {
         Ok(())
     }
 
+    /// Only the local operator can authorize estimated MCP taps, and only
+    /// for the current calibrated, confirmed mirror. Individual requests must
+    /// still explicitly select the estimate.
+    pub fn allow_mcp_estimates(&self, allow: bool) -> Result<()> {
+        if !allow {
+            self.estimate_grant.lock().unwrap().take();
+            self.interrupt();
+            return Ok(());
+        }
+        let state = self.try_lock()?;
+        let epoch = self.input_epoch();
+        let m = &state
+            .session
+            .as_ref()
+            .context("请先连接控制板")?
+            .actions
+            .motion()
+            .cfg;
+        ensure!(m.calibrated, "请先校准指针");
+        let (image, _, _, stream) = (self.latest)()?;
+        ensure!(
+            epoch & 1 == 0
+                && (self.input_allowed)()
+                && !iphone_mcp_vision::ScreenMap::detect(&image, m.screen.w, m.screen.h)
+                    .landscape(),
+            "请先确认竖屏投屏并恢复操控"
+        );
+        *self.estimate_grant.lock().unwrap() = Some(EstimateGrant {
+            input_epoch: epoch,
+            stream,
+            dimensions: image.dimensions(),
+        });
+        Ok(())
+    }
+
+    pub fn mcp_estimates_allowed(&self) -> bool {
+        let mut grant = self.estimate_grant.lock().unwrap();
+        if let Some(g) = *grant {
+            if self.input_epoch() == g.input_epoch
+                && (self.input_allowed)()
+                && (self.latest)().is_ok_and(|(image, _, _, stream)| {
+                    g.stream == stream && g.dimensions == image.dimensions()
+                })
+            {
+                return true;
+            }
+            *grant = None;
+        }
+        false
+    }
+
+    pub fn take_link_loss(&self) -> bool {
+        self.link_loss.swap(false, SeqCst)
+    }
+
+    // Never allow a future input to silently reopen a port that disappeared.
+    // A new physical connection needs fresh target, calibration and route checks.
+    fn checked<T>(&self, state: &mut State, result: Result<T>) -> Result<T> {
+        if result.as_ref().is_err_and(|e| {
+            matches!(
+                e.downcast_ref::<LinkError>(),
+                Some(LinkError::NotConnected(_) | LinkError::Io { .. } | LinkError::Timeout(..))
+            )
+        }) {
+            state.session = None;
+            self.interrupt();
+            self.link_loss.store(true, SeqCst);
+        }
+        result
+    }
+
     pub fn profiles(&self) -> Vec<ProfileSummary> {
         list_profiles(&self.dir)
     }
@@ -162,22 +267,27 @@ impl Control {
         let (config, motion) = profile::load(&self.dir, width, height)?;
         let calibrated = motion.calibrated;
         let fast = state.fast;
-        if let Some(session) = &mut state.session {
+        // Complete all fallible work before publishing new coordinate geometry.
+        // A concurrent input admitted on the old size must not run on the new one.
+        let mut status = if let Some(session) = &mut state.session {
+            let status = session.status(self.paused(), fast);
+            let status = self.checked(&mut state, status)?;
+            let session = state.session.as_mut().expect("successful status");
             if session.actions.motion().cfg.calibrated {
-                let _ = profile::save(&self.dir, &session.actions.motion().cfg);
+                profile::save(&self.dir, &session.actions.motion().cfg)?;
             }
             session.actions.replace_motion_profile(config, motion, fast);
             session.last_pointer = None;
-            return session.status(self.paused());
-        }
-        Ok(json!({
-            "connected": false,
-            "width": width,
-            "height": height,
-            "calibrated": calibrated,
-            "paused": self.paused(),
-            "fast": fast,
-        }))
+            status
+        } else {
+            json!({"connected": false, "paused":self.paused(), "fast":fast})
+        };
+        *self.dimensions.write().unwrap() = (width, height);
+        self.epoch.fetch_add(2, SeqCst);
+        status["width"] = json!(width);
+        status["height"] = json!(height);
+        status["calibrated"] = json!(calibrated);
+        Ok(status)
     }
 
     pub fn disconnect(&self) -> Result<()> {
@@ -214,6 +324,9 @@ impl Control {
         let check = guard.clone();
         let input_allowed = self.input_allowed.clone();
         let mut client = open()?;
+        let timings = self.timings.clone();
+        timings.clear();
+        client.set_command_timing(move |kind, elapsed, ok| timings.record(true, kind, elapsed, ok));
         client.set_before_send(move |line| {
             if !matches!(
                 line.split_ascii_whitespace().next(),
@@ -238,30 +351,122 @@ impl Control {
             guard,
             last_pointer: None,
         };
-        let status = session.status(self.paused())?;
+        let status = session.status(self.paused(), state.fast)?;
+        *self.dimensions.write().unwrap() = (width, height);
+        self.epoch.fetch_add(2, SeqCst);
         state.session = Some(session);
+        self.link_loss.store(false, SeqCst);
         Ok(status)
     }
 
     pub fn call(&self, tool: &str, args: &Value) -> Result<Value> {
-        let epoch = self.epoch.load(SeqCst);
+        self.call_at(tool, args, self.input_epoch())
+    }
+
+    pub fn call_at(&self, tool: &str, args: &Value, epoch: u64) -> Result<Value> {
         let command: Command =
             serde_json::from_value(json!({(tool): args})).context("手机操控参数有误")?;
         let mut state = self.try_lock()?;
         let fast = state.fast;
+        if matches!(command, Command::Status {}) {
+            let status = state
+                .session
+                .as_mut()
+                .context("未连接 ESP32，请先在应用中连接控制板")?
+                .status(self.paused(), fast);
+            return self.checked(&mut state, status);
+        }
+        let session = self.admit(&mut state, epoch, fast)?;
+        let result = session.execute(command, fast, &self.dir);
+        if result.is_err() {
+            // An acknowledgement could have been lost after the board moved.
+            session.reset_pointer(fast);
+        }
+        self.checked(&mut state, result)
+    }
+
+    pub fn type_with_progress(
+        &self,
+        text: &str,
+        epoch: u64,
+        confirmed: impl FnMut(usize),
+    ) -> Result<()> {
+        ensure!(text.len() <= 1024, "单次输入最多 1024 个 ASCII 字符");
+        let mut state = self.try_lock()?;
+        let fast = state.fast;
+        let session = self.admit(&mut state, epoch, fast)?;
+        let result = session.actions.type_with_progress(text, confirmed);
+        if result.is_err() {
+            session.reset_pointer(fast);
+        }
+        self.checked(&mut state, result).map(|_| ())
+    }
+
+    pub fn tap_observed(
+        &self,
+        epoch: u64,
+        target: (f64, f64),
+        size: crate::Size,
+        video: crate::Video,
+        frame: Arc<crate::video::Frame>,
+        estimate: bool,
+    ) -> Result<(Value, Arc<crate::video::Frame>)> {
+        let mut state = self.try_lock()?;
+        if estimate {
+            ensure!(
+                self.mcp_estimates_allowed(),
+                "请先在本机 MCP 面板允许本次投屏快速点击"
+            );
+            ensure!(
+                frame.at.elapsed() <= Duration::from_millis(1500),
+                "镜像画面过旧，请刷新画面或使用视觉校正"
+            );
+        }
+        let fast = state.fast || estimate;
+        let session = self.admit(&mut state, epoch, fast)?;
+        let screen = session.actions.motion().cfg.screen;
+        ensure!(
+            size == (screen.w as u32, screen.h as u32),
+            "坐标尺寸已变化，请重新截图"
+        );
+        ensure!(
+            !estimate || session.actions.motion().cfg.calibrated,
+            "当前设备未校准"
+        );
+        session
+            .guard
+            .observe(Some(frames::Observation { video, frame }));
+        let result = session.execute(
+            Command::Tap {
+                x: target.0,
+                y: target.1,
+            },
+            fast,
+            &self.dir,
+        );
+        let baseline = session
+            .guard
+            .observe(None)
+            .expect("observation held under board lock")
+            .frame;
+        if result.is_err() {
+            session.reset_pointer(fast);
+        }
+        Ok((self.checked(&mut state, result)?, baseline))
+    }
+
+    fn admit<'a>(&self, state: &'a mut State, epoch: u64, fast: bool) -> Result<&'a mut Session> {
         let session = state
             .session
             .as_mut()
             .context("未连接 ESP32，请先在应用中连接控制板")?;
-        if matches!(command, Command::Status {}) {
-            return session.status(self.paused());
-        }
         ensure!((self.input_allowed)(), "请在 LumaPort 窗口确认本次兼容投屏");
         ensure!(
             epoch & 1 == 0 && epoch == self.epoch.load(SeqCst),
             "safety_hold: 手机操控已暂停"
         );
         if session.guard.admit(epoch)
+            || session.actions.cfg.tap.closed_loop == fast
             || (fast
                 && session
                     .last_pointer
@@ -269,12 +474,7 @@ impl Control {
         {
             session.reset_pointer(fast);
         }
-        let result = session.execute(command, fast, &self.dir);
-        if result.is_err() {
-            // An acknowledgement could have been lost after the board moved.
-            session.reset_pointer(fast);
-        }
-        result
+        Ok(session)
     }
 }
 
@@ -323,7 +523,7 @@ impl Session {
         self.actions.configure_desktop_pointer(fast);
     }
 
-    fn status(&mut self, paused: bool) -> Result<Value> {
+    fn status(&mut self, paused: bool, fast: bool) -> Result<Value> {
         let reply = match self.actions.status() {
             Ok(reply) => reply,
             Err(e) => {
@@ -339,7 +539,7 @@ impl Session {
         let mut status = json!(reply.fields);
         status["endpoint"] = json!(self.actions.endpoint());
         status["paused"] = json!(paused);
-        status["fast"] = json!(!self.actions.cfg.tap.closed_loop);
+        status["fast"] = json!(fast);
         status["calibrated"] = json!(m.calibrated);
         status["width"] = json!(m.screen.w as u32);
         status["height"] = json!(m.screen.h as u32);

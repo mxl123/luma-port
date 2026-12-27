@@ -6,28 +6,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    const uint8_t *pixels;
-    uint32_t width;
-    uint32_t height;
-} VtFrame;
+#include "nv12.h"
 
 typedef struct {
     CMVideoFormatDescriptionRef fmt;
     VTDecompressionSessionRef session;
     uint8_t *avcc;
     size_t avcc_cap;
-    uint8_t *rgb;
-    size_t rgb_cap;
-    uint32_t width;
-    uint32_t height;
-    int has_frame;
+    CVPixelBufferRef image;
     OSStatus cb_status;
 } VtDecoder;
-
-static inline uint8_t sat(int v) {
-    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
-}
 
 static void vt_callback(void *refcon, void *source_refcon, OSStatus status,
                         VTDecodeInfoFlags info_flags, CVImageBufferRef image_buffer,
@@ -41,56 +29,28 @@ static void vt_callback(void *refcon, void *source_refcon, OSStatus status,
         dec->cb_status = status != noErr ? status : kVTVideoDecoderBadDataErr;
         return;
     }
-    CVPixelBufferLockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
-    size_t w = CVPixelBufferGetWidth(image_buffer);
-    size_t h = CVPixelBufferGetHeight(image_buffer);
-    const uint8_t *y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0);
-    const uint8_t *uv_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1);
-    size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
-    size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
-    if (y_plane && uv_plane && w >= 2 && w <= 4096 && h >= 2 && h <= 4096 &&
-        (w & 1) == 0 && (h & 1) == 0 && w * h <= 4096 * 2160) {
-        size_t need = w * h * 3;
-        if (need > dec->rgb_cap) {
-            uint8_t *next = (uint8_t *)realloc(dec->rgb, need);
-            if (!next) {
-                CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
-                dec->cb_status = kVTAllocationFailedErr;
-                return;
-            }
-            dec->rgb = next;
-            dec->rgb_cap = need;
-        }
-        // BT.601 limited range, matching OpenH264 and Windows Media Foundation.
-        for (size_t y = 0; y < h; ++y) {
-            const uint8_t *yy = y_plane + y * y_stride;
-            const uint8_t *uv = uv_plane + (y / 2) * uv_stride;
-            uint8_t *dst = dec->rgb + y * w * 3;
-            for (size_t x = 0; x < w; x += 2) {
-                int u = (int)uv[x] - 128;
-                int v = (int)uv[x + 1] - 128;
-                int rv = 409 * v;
-                int guv = -100 * u - 208 * v;
-                int bu = 516 * u;
-                int l0 = 298 * ((int)yy[x] - 16) + 128;
-                dst[0] = sat((l0 + rv) >> 8);
-                dst[1] = sat((l0 + guv) >> 8);
-                dst[2] = sat((l0 + bu) >> 8);
-                int l1 = 298 * ((int)yy[x + 1] - 16) + 128;
-                dst[3] = sat((l1 + rv) >> 8);
-                dst[4] = sat((l1 + guv) >> 8);
-                dst[5] = sat((l1 + bu) >> 8);
-                dst += 6;
-            }
-        }
-        dec->width = (uint32_t)w;
-        dec->height = (uint32_t)h;
-        dec->has_frame = 1;
-        dec->cb_status = noErr;
-    } else {
-        dec->cb_status = kVTVideoDecoderBadDataErr;
+    // Retain only the newest complete picture. No caller-owned pointer is
+    // stored in the session or passed as a frame refcon.
+    if (dec->image)
+        CVPixelBufferRelease(dec->image);
+    dec->image = CVPixelBufferRetain(image_buffer);
+}
+
+static int vt_output(CVPixelBufferRef image, void *out) {
+    if (CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        CVPixelBufferGetPlaneCount(image) != 2 ||
+        CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return kVTVideoDecoderBadDataErr;
     }
-    CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
+    size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image);
+    int ok = CVPixelBufferGetHeightOfPlane(image, 0) >= h &&
+             CVPixelBufferGetHeightOfPlane(image, 1) >= h / 2 &&
+             luma_store_nv12(out,
+                CVPixelBufferGetBaseAddressOfPlane(image, 0), CVPixelBufferGetBytesPerRowOfPlane(image, 0),
+                CVPixelBufferGetBaseAddressOfPlane(image, 1), CVPixelBufferGetBytesPerRowOfPlane(image, 1),
+                w, h);
+    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    return ok ? 0 : kVTVideoDecoderBadDataErr;
 }
 
 static size_t find_start_code(const uint8_t *data, size_t len, size_t from, size_t *prefix_len) {
@@ -207,15 +167,65 @@ int vt_create(const uint8_t *annex_b, uint32_t len, void **out) {
     return 0;
 }
 
-int vt_decode(void *ptr, const uint8_t *annex_b, uint32_t len, VtFrame *out) {
-    VtDecoder *dec = (VtDecoder *)ptr;
-    out->pixels = NULL;
-    out->width = 0;
-    out->height = 0;
-    if (!dec || !dec->session || !annex_b || len == 0) {
-        return -1;
+static int vt_reserve(VtDecoder *dec, size_t need) {
+    if (need <= dec->avcc_cap)
+        return 0;
+    size_t cap = need < 65536 ? 65536 : need * 2;
+    uint8_t *next = (uint8_t *)realloc(dec->avcc, cap);
+    if (!next)
+        return (int)kVTAllocationFailedErr;
+    dec->avcc = next;
+    dec->avcc_cap = cap;
+    return 0;
+}
+
+static int vt_submit(VtDecoder *dec, size_t avcc_len, void *out) {
+    CMBlockBufferRef block = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault, dec->avcc, avcc_len, kCFAllocatorNull,
+        NULL, 0, avcc_len, 0, &block);
+    if (st != noErr || !block) {
+        return (int)(st != noErr ? st : -3);
     }
 
+    CMSampleBufferRef sample = NULL;
+    const size_t sample_size = avcc_len;
+    st = CMSampleBufferCreateReady(
+        kCFAllocatorDefault, block, dec->fmt, 1, 0, NULL, 1, &sample_size, &sample);
+    CFRelease(block);
+    if (st != noErr || !sample) {
+        return (int)(st != noErr ? st : -4);
+    }
+
+    // Synchronous mode: no asynchronous or temporal processing flags.
+    dec->cb_status = noErr;
+    VTDecodeInfoFlags flags = 0;
+    st = VTDecompressionSessionDecodeFrame(dec->session, sample, 0, NULL, &flags);
+    CFRelease(sample);
+    if (st == noErr)
+        st = dec->cb_status;
+    if (dec->image) {
+        if (st == noErr)
+            st = vt_output(dec->image, out);
+        CVPixelBufferRelease(dec->image);
+        dec->image = NULL;
+    }
+    return st;
+}
+
+int vt_decode(void *ptr, const uint8_t *data, uint32_t len, int avcc, void *out) {
+    VtDecoder *dec = (VtDecoder *)ptr;
+    if (!dec || !dec->session || !data || len == 0 || !out)
+        return -1;
+    if (avcc) {
+        // The host has validated every length and excluded parameter changes.
+        int st = vt_reserve(dec, len);
+        if (st != 0)
+            return st;
+        memcpy(dec->avcc, data, len);
+        return vt_submit(dec, len, out);
+    }
+    const uint8_t *annex_b = data;
     const uint8_t *new_params[16];
     size_t new_sizes[16];
     size_t new_param_count = 0;
@@ -237,15 +247,9 @@ int vt_decode(void *ptr, const uint8_t *annex_b, uint32_t len, VtFrame *out) {
                 new_param_count++;
             } else if (nal_type >= 1 && nal_type <= 5) {
                 size_t need = avcc_len + 4 + nal_len;
-                if (need > dec->avcc_cap) {
-                    size_t cap = need < 65536 ? 65536 : need * 2;
-                    uint8_t *next = (uint8_t *)realloc(dec->avcc, cap);
-                    if (!next) {
-                        return (int)kVTAllocationFailedErr;
-                    }
-                    dec->avcc = next;
-                    dec->avcc_cap = cap;
-                }
+                int st = vt_reserve(dec, need);
+                if (st != 0)
+                    return st;
                 dec->avcc[avcc_len] = (uint8_t)((nal_len >> 24) & 0xFF);
                 dec->avcc[avcc_len + 1] = (uint8_t)((nal_len >> 16) & 0xFF);
                 dec->avcc[avcc_len + 2] = (uint8_t)((nal_len >> 8) & 0xFF);
@@ -268,40 +272,7 @@ int vt_decode(void *ptr, const uint8_t *annex_b, uint32_t len, VtFrame *out) {
         return 0;
     }
 
-    CMBlockBufferRef block = NULL;
-    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
-        kCFAllocatorDefault, dec->avcc, avcc_len, kCFAllocatorNull,
-        NULL, 0, avcc_len, 0, &block);
-    if (st != noErr || !block) {
-        return (int)(st != noErr ? st : -3);
-    }
-
-    CMSampleBufferRef sample = NULL;
-    const size_t sample_size = avcc_len;
-    st = CMSampleBufferCreateReady(
-        kCFAllocatorDefault, block, dec->fmt, 1, 0, NULL, 1, &sample_size, &sample);
-    CFRelease(block);
-    if (st != noErr || !sample) {
-        return (int)(st != noErr ? st : -4);
-    }
-
-    dec->has_frame = 0;
-    dec->cb_status = noErr;
-    VTDecodeInfoFlags flags = 0;
-    st = VTDecompressionSessionDecodeFrame(dec->session, sample, 0, NULL, &flags);
-    CFRelease(sample);
-    if (st != noErr) {
-        return (int)st;
-    }
-    if (dec->cb_status != noErr) {
-        return (int)dec->cb_status;
-    }
-    if (dec->has_frame) {
-        out->pixels = dec->rgb;
-        out->width = dec->width;
-        out->height = dec->height;
-    }
-    return 0;
+    return vt_submit(dec, avcc_len, out);
 }
 
 void vt_close(void *ptr) {
@@ -317,6 +288,7 @@ void vt_close(void *ptr) {
         CFRelease(dec->fmt);
     }
     free(dec->avcc);
-    free(dec->rgb);
+    if (dec->image)
+        CVPixelBufferRelease(dec->image);
     free(dec);
 }

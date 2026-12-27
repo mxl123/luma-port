@@ -5,26 +5,35 @@
 <h1 align="center">LumaPort · 映控</h1>
 
 <p align="center">
-  把 iPhone 画面投到电脑，让本机的 AI 客户端通过 MCP 看屏、操作并检查结果。
+  在电脑上查看和操作 iPhone，用 ESP32 模拟键鼠，也支持本机 AI 客户端。
 </p>
 
 <p align="center">
   <a href="README.en.md">English</a> ·
   <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">自动构建</a> ·
   <a href="docs/build.md">构建与打包</a> ·
-  <a href="docs/mcp.md">17 个 MCP 工具</a> ·
+  <a href="docs/mcp.md">18 个 MCP 工具</a> ·
   <a href="docs/receiver.md">投屏排错</a> ·
   <a href="LICENSE">GPL-3.0-only</a>
 </p>
 
-**LumaPort** 是一款用 Rust 编写的 Windows 和 macOS 桌面应用。只想看屏幕时，用 iPhone 自带的「屏幕镜像」即可。接上 XIAO ESP32-S3 控制板后，你可以直接点击预览画面，也可以让多个 AI 客户端共用一个本机 MCP 服务。
+**LumaPort** 支持 macOS 和 Windows。只想看屏幕时，用 iPhone 自带的「屏幕镜像」即可。接上 XIAO ESP32-S3 控制板后，你可以直接点击预览画面，也可以让多个 AI 客户端共用一个本机 MCP 服务。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/lumaport-dark.png">
-    <img src="docs/lumaport.png" width="860" alt="LumaPort 主窗口，左侧等待 AirPlay 投屏，右侧可连接 ESP32、选择定位方式和复制 MCP 地址">
+    <img src="docs/lumaport.png" width="860" alt="LumaPort 主窗口，左侧等待 AirPlay 投屏，右侧可连接 ESP32、选择定位方式与投屏画质">
   </picture>
 </p>
+
+## 打开应用
+
+| 电脑 | 选择的 ZIP | 解压后打开 |
+| --- | --- | --- |
+| macOS 12 及以上 | `macOS-universal` 兼容两种芯片。也可按处理器选择 `Apple-Silicon-arm64` 或 `Intel-x86_64` | `LumaPort.app` |
+| Windows 10 / 11 x64 | `Windows-x64` | `LumaPort.exe` |
+
+先退出旧版，再完整解压。运行应用无需安装开发工具。测试包可能缺少发布者签名或 Apple 公证，请核对来源和校验值。升级到本版可继续使用已安装的 Tapveo v0.4.1 固件。请从[第一次连接](#第一次连接)开始，遇到卡顿可在「设备 → 连接诊断」查看每个环节的耗时。
 
 ## 工作原理
 
@@ -37,33 +46,18 @@
 
 当前版本只接收画面，静音显示。横屏可预览，坐标操作需要竖屏。AirPlay 镜像仍是实验功能，部分 iPhone 需要使用兼容投屏。
 
-## 从源码运行
-
-准备 Rust 1.95+、Python 3.9+ 和 C++ 工具链。Windows x64 可安装 Visual Studio 的「使用 C++ 的桌面开发」和 Windows SDK，macOS 12+ 使用 Xcode 命令行工具。macOS 上请将 `python` 替换为 `python3`。
-
-```sh
-git clone https://github.com/mxl123/luma-port.git
-cd luma-port
-python scripts/fetch_firmware.py
-cargo build --release --locked
-```
-
-第三步从 [Tapveo v0.4.1](https://github.com/tapveo/core/releases/tag/v0.4.1) 下载固件并校验大小和 SHA-256，无需连接控制板。编译完成后运行 Windows 的 `target/release/lumaport.exe` 或 macOS 的 `./target/release/lumaport`。运行时无需 Python、Node.js 或单独的 MCP 进程。
-
-使用预编译版本时，M 系列 Mac 选择 `Apple-Silicon-arm64`，Intel Mac 选择 `Intel-x86_64`，Windows 选择 `Windows-x64`。解压后打开 `LumaPort.app` 或 `LumaPort.exe`。构建包可能没有发布者签名或 Apple 公证。离线准备固件、打包和测试命令见[构建指南](docs/build.md)。
-
 ## 第一次连接
 
-1. **投屏。** 让电脑与 iPhone 接入同一个可信局域网。在 iPhone 控制中心打开「屏幕镜像」，选择 **LumaPort**。需要配对码时，在电脑窗口左下角点「显示配对码」。
+1. **投屏。** 让电脑与 iPhone 接入同一个可信局域网。在 iPhone 控制中心打开「屏幕镜像」，选择 **LumaPort**。需要配对码时，在电脑窗口中间点「显示配对码」。
 2. **连接控制板。** 使用带有 Tapveo v0.4.1 固件的 **Seeed Studio XIAO ESP32-S3**。用 USB 数据线接到电脑，在 iPhone 蓝牙设置里配对 `iphone-mcp-XXXX`。空白板请先按[固件安装说明](docs/board.md)操作。
-3. **校准。** 在 iPhone 上开启「辅助触控」，把指针颜色设为红色。保持竖屏，在「投屏控制」选择串口，核对竖屏坐标尺寸，点「连接 ESP32」。确认投屏和蓝牙连接的是同一部手机，在安全页面点「标定指针」。
-4. **试一次操作。** 在预览画面中单击、长按或拖动。默认使用「视觉校正」。连续点击大按钮时可以试「快速估算」，偏移时点「指针归零」。详见[定位与校准](docs/control.md)。
+3. **校准。** 在 iPhone 上开启「辅助触控」，把指针颜色设为红色。确认投屏和蓝牙连接的是同一部手机。保持竖屏，打开一个没有敏感操作的页面，在「操控」选择串口，点「连接控制板」。首次识别尺寸后会尝试自动校准。若未成功，核对「设备尺寸与指针归零」中的坐标尺寸，点「校准指针」。
+4. **试一次操作。** 在画面上单击、长按、拖动或滚动。按 Esc 可暂停。默认使用「视觉校正」。校准后，连续点击低风险大按钮可以试「快速估算」。偏移时展开「设备尺寸与指针归零」，点「指针归零」。详见[定位与校准](docs/control.md)。
 
 > **输入配对码后仍然连接失败？** 在电脑端点「兼容投屏」，在手机上改选 **LumaPort Link**。该模式允许同一局域网内的设备免配对码投屏。请先核对预览，再点「确认本次投屏」。每次连接都需要单独确认，确认前 MCP 无法截图或发送输入。重启后恢复配对码模式。[更多排错方法](docs/receiver.md)
 
 ## 连接 AI 客户端
 
-打开「MCP 接入」，复制完整地址或直接复制 JSON、Codex TOML 配置。在同一台电脑上使用支持 **Streamable HTTP** 的客户端。服务只监听 `127.0.0.1`，默认端口为 `17861`，以应用复制的完整地址为准。
+打开「MCP」，复制完整地址或直接复制 JSON、Codex TOML 配置。在同一台电脑上使用支持 **Streamable HTTP** 的客户端。服务只监听 `127.0.0.1`，默认端口为 `17861`，以应用复制的完整地址为准。
 
 ```json
 {
@@ -95,7 +89,14 @@ cargo build --release --locked
 
 区域依次为左上角 x、y、宽、高，使用手机映射坐标。请根据当前截图换算位置。检测到变化后仍需核对返回的图片，超时时也应先查看画面，避免重复点击。[完整工具列表与坐标换算](docs/mcp.md)
 
-## 从发出点击到收到新画面
+## 0.2.0 的延迟与排查
+
+- 从「操控」选择投屏画质。网络不稳时选「低延迟」，停止手机镜像后重新投屏。接收端会把建议长边降到 1080 像素，继续请求最高 60 fps。
+- 从「设备 → 连接诊断」查看最近的解码、预览和控制板应答耗时。长文本会显示已确认进度，暂停后请先核对手机内容。
+- MCP 的点击默认使用视觉校正。可以用 `observe_region` 配合 `max_side` 减少等待和图片体积。MCP 的快速估算需要本机单独授权。
+- [性能测试与测量边界](docs/performance.md) · [实机验收与发布清单](docs/production.md)
+
+## 历史实测 · 0.1.1 从点击到收到新画面
 
 Windows x64 上通过 USB 串口连接 ESP32，使用蓝牙 HID 操作真实 iPhone，在系统计算器里交替点击 8 和清除。计时从 MCP 客户端发出 `tap` 开始，到收到包含完整 JPEG 的响应结束。逐张比对数字区，确认返回的是预期结果。
 
@@ -112,6 +113,19 @@ Windows x64 上通过 USB 串口连接 ESP32，使用蓝牙 HID 操作真实 iPh
 - **完整 MCP 地址相当于操作凭据。** 获得地址的本机程序可以读取画面，并在连接控制板后发送输入。请勿公开真实配置、日志或含密钥的截图。AI 客户端可能把画面发送给所用模型。
 - 「暂停操控」会拦截所有客户端的新输入，已经交给固件的动作可能执行完毕。暂停期间仍能截图，处理隐私信息前请停止投屏。关闭窗口会结束本机服务。
 - 主目录下的 `.config/lumaport/settings.json` 保存 MCP 密钥、配对码和控制板连接密钥，未额外加密。Wi-Fi 控制通道认证后的指令为明文。仅在可信网络上操作已获授权的设备。
+
+## 从源码运行
+
+准备 Rust 1.95+、Python 3.9+、CMake 和 C/C++ 工具链。Windows x64 可安装 Visual Studio 的「使用 C++ 的桌面开发」和 Windows SDK，macOS 12+ 使用 Xcode 命令行工具。macOS 上请将 `python` 替换为 `python3`。
+
+```sh
+git clone https://github.com/mxl123/luma-port.git
+cd luma-port
+python scripts/fetch_firmware.py
+cargo build --release --locked
+```
+
+第三步从 [Tapveo v0.4.1](https://github.com/tapveo/core/releases/tag/v0.4.1) 下载固件并校验大小和 SHA-256，无需连接控制板。编译完成后运行 Windows 的 `target/release/lumaport.exe` 或 macOS 的 `./target/release/lumaport`。运行时无需 Python、Node.js 或单独的 MCP 进程。
 
 ## 参与项目
 

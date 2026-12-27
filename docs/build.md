@@ -1,6 +1,6 @@
 # 从 Rust 源码构建 LumaPort
 
-需要 Rust 1.95 或更新版本、C++ 编译工具链和 Python 3.9+。当前锁文件在 Rust 1.100.1 上验证。建议在 x86-64 上安装 NASM 以启用 OpenH264 的汇编优化。准备固件和打包只用 Python 标准库。运行应用无需 Python，构建桌面应用无需 ESP-IDF。
+需要 Rust 1.95 或更新版本、C/C++ 编译工具链、CMake 和 Python 3.9+。当前锁文件在 Rust 1.100.1 上验证。建议在 x86-64 上安装 NASM 以启用 OpenH264 的汇编优化。准备固件和打包只用 Python 标准库。运行应用无需 Python，构建桌面应用无需 ESP-IDF。
 
 ## GitHub 自动构建
 
@@ -12,7 +12,7 @@
 | Intel Mac | `macOS-Intel-x86_64.zip` |
 | Windows x64 | `Windows-x64.zip` |
 
-Mac 上可在苹果菜单的「关于本机」中查看芯片或处理器。两个平台分别编译并运行本机测试，两个 macOS 应用包各自使用临时签名。
+Mac 上可在苹果菜单的「关于本机」中查看芯片或处理器。两个平台分别编译并运行本机测试，两个 macOS 应用包各自使用临时签名。发布到 GitHub Release 时，工作流检查三个 ZIP 的完整性，并附上 `SHA256SUMS.txt`。在三个文件所在目录，macOS 可运行 `shasum -a 256 -c SHA256SUMS.txt`。只下载一个文件时可单独计算其哈希，Windows 使用 `Get-FileHash -Algorithm SHA256 <文件名>`，macOS 使用 `shasum -a 256 <文件名>`。
 
 ## 首次构建前
 
@@ -31,11 +31,16 @@ python scripts/fetch_firmware.py
 在源码根目录运行以下命令。默认测试使用模拟控制板、合成画面和本机临时监听端口，不会修改实体设备。物理设备测试与性能测量见 [MCP 文档](mcp.md)。
 
 ```sh
+python -m unittest discover -s scripts
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --locked --release
 cargo test --manifest-path vendor/tapveo/Cargo.toml --workspace
 ```
+
+截图编码的 libjpeg-turbo 随 `turbojpeg-sys` 一起由 CMake 编译。正常构建使用仓库内的中文字体子集。界面新增汉字后，按 [subset_font.py](../scripts/subset_font.py) 的说明，使用脚本所列版本的字体和 fontTools 重新生成两个 TTF，核对源文件校验值并提交更新。无需在用户机器上安装这两项构建工具。
+
+[性能测试](performance.md)列出模拟 ESP、持续解码、并发截图和可选的窗口回放方法。发行包内的 `scripts/check_live.py` 只读检查本机 MCP，使用 `--seconds 30 --require-stream` 可检查持续投屏。
 
 ## Windows x64
 
@@ -46,10 +51,13 @@ cargo build --release --locked
 New-Item -ItemType Directory -Force dist | Out-Null
 python scripts/notices.py dist/THIRD_PARTY.txt --target x86_64-pc-windows-msvc
 python scripts/package.py windows
-pwsh -File scripts/smoke.ps1 -Exe target/release/lumaport.exe
+$bundle = Get-ChildItem -Path dist -Filter 'LumaPort-*-Windows-x64.zip' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$unpacked = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+Expand-Archive -LiteralPath $bundle.FullName -DestinationPath $unpacked
+pwsh -File scripts/smoke.ps1 -Exe (Join-Path $unpacked LumaPort.exe)
 ```
 
-使用 GNU 时，将清单命令中的目标改为 `x86_64-pc-windows-gnu`，并追加 `--mingw <MINGW64安装目录>`。冒烟测试会尝试在本机启动打包后的程序、确认 MCP 和接收器监听、列出工具并正常退出。请先关闭其他 LumaPort 实例及占用 47100 的旧接收器。设置了 `CARGO_TARGET_DIR` 时，相应替换测试程序路径。
+使用 GNU 时，将清单命令中的目标改为 `x86_64-pc-windows-gnu`，并追加 `--mingw <MINGW64安装目录>`。冒烟测试会尝试在本机启动打包后的程序、确认 MCP 和接收器监听、列出工具并正常退出。请先关闭其他 LumaPort 实例及占用 47100 的旧接收器。启动测试会使用当前用户的配置。建议使用独立测试账户，结束后可移除这次解压的临时目录。
 
 ## macOS 分架构打包
 
@@ -74,6 +82,8 @@ done
 python3 scripts/notices.py dist/THIRD_PARTY.txt --target aarch64-apple-darwin --target x86_64-apple-darwin
 python3 scripts/package.py macos
 ```
+
+打包前请确认可执行文件来自目标 release 构建。脚本会检查 Mac 可执行文件的架构，Windows 的 x64 和图形子系统标记，并拦截含布局或回放测试入口的程序。生成的 ZIP 附带只读诊断脚本、文档和许可文件。重新构建、生成字体和跑基准测试仍需使用完整源码。
 
 ## 本机验收
 

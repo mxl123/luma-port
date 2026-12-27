@@ -14,7 +14,8 @@ use std::sync::{
 };
 use tokio::sync::oneshot;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QualityMode {
     #[default]
     Auto,
@@ -27,9 +28,9 @@ impl QualityMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "自动",
-            Self::High => "超清",
+            Self::High => "高清",
             Self::Balanced => "均衡",
-            Self::Smooth => "流畅",
+            Self::Smooth => "低延迟",
         }
     }
 }
@@ -38,9 +39,9 @@ impl QualityMode {
 pub enum QualityTier {
     /// 1920x1920 @ 60fps: portrait iPhones stream at ~886x1920, landscape at 1920x886.
     High,
-    /// 1920x1440 @ 45fps: portrait ~664x1440, balanced sharpness and bandwidth.
+    /// Limit both orientations to 1440 px while preserving a 60 Hz target.
     Balanced,
-    /// 1280x1080 @ 30fps: low-bandwidth fallback for congested Wi-Fi.
+    /// Reduce pixel count before sacrificing pointer feedback rate.
     Smooth,
 }
 
@@ -48,16 +49,16 @@ impl QualityTier {
     pub const fn spec(self) -> (u32, u32, u32) {
         match self {
             Self::High => (1920, 1920, 60),
-            Self::Balanced => (1920, 1440, 45),
-            Self::Smooth => (1280, 1080, 30),
+            Self::Balanced => (1440, 1440, 60),
+            Self::Smooth => (1080, 1080, 60),
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::High => "超清",
+            Self::High => "高清",
             Self::Balanced => "均衡",
-            Self::Smooth => "流畅",
+            Self::Smooth => "低延迟",
         }
     }
 
@@ -92,8 +93,8 @@ pub struct AdaptiveDisplay {
 impl AdaptiveDisplay {
     pub fn new(mode: QualityMode) -> Self {
         let tier = match mode {
-            QualityMode::Auto | QualityMode::High => QualityTier::High,
-            QualityMode::Balanced => QualityTier::Balanced,
+            QualityMode::High => QualityTier::High,
+            QualityMode::Auto | QualityMode::Balanced => QualityTier::Balanced,
             QualityMode::Smooth => QualityTier::Smooth,
         };
         let (w, h, fps) = tier.spec();
@@ -126,8 +127,8 @@ impl AdaptiveDisplay {
         s.poor_streak = 0;
         s.good_streak = 0;
         s.tier = match mode {
-            QualityMode::Auto | QualityMode::High => QualityTier::High,
-            QualityMode::Balanced => QualityTier::Balanced,
+            QualityMode::High => QualityTier::High,
+            QualityMode::Auto | QualityMode::Balanced => QualityTier::Balanced,
             QualityMode::Smooth => QualityTier::Smooth,
         };
         let (w, h, fps) = s.tier.spec();
@@ -185,6 +186,8 @@ impl AdaptiveDisplay {
 
 #[cfg(windows)]
 mod mf;
+#[cfg(any(target_os = "macos", windows))]
+mod nv12;
 #[cfg(target_os = "macos")]
 mod vt;
 
@@ -194,6 +197,8 @@ enum VideoDecoder {
     #[cfg(target_os = "macos")]
     Mac(vt::Decoder),
     Software(Decoder),
+    #[cfg(test)]
+    BrokenNative,
 }
 
 type Picture = (u32, u32, Vec<u8>);
@@ -210,6 +215,10 @@ impl VideoDecoder {
             diagnostic("Apple VideoToolbox");
             return Ok(Self::Mac(decoder));
         }
+        Self::software(config)
+    }
+
+    fn software(config: &[u8]) -> Result<Self> {
         diagnostic("OpenH264");
         let mut decoder = Decoder::new()?;
         decoder.decode(config)?;
@@ -218,10 +227,12 @@ impl VideoDecoder {
 
     fn picture(&mut self, data: &[u8]) -> Result<Option<Picture>> {
         match self {
+            #[cfg(test)]
+            Self::BrokenNative => anyhow::bail!("native decoder failed"),
             #[cfg(windows)]
-            Self::Windows(decoder) => Ok(decoder.decode(data)?.map(|frame| frame.into_rgb())),
+            Self::Windows(decoder) => Ok(decoder.decode(data)?),
             #[cfg(target_os = "macos")]
-            Self::Mac(decoder) => Ok(decoder.decode(data)?.map(|frame| frame.into_rgb())),
+            Self::Mac(decoder) => Ok(decoder.decode(data)?),
             Self::Software(decoder) => {
                 let Some(frame) = decoder.decode(data)? else {
                     return Ok(None);
@@ -236,7 +247,26 @@ impl VideoDecoder {
                     "不支持的画面尺寸 {w} × {h}"
                 );
                 let mut rgb = vec![0; w * h * 3];
-                frame.write_rgb8(&mut rgb);
+                // The camera may choose widths such as 664 or 886. Use the
+                // same integer SIMD colour matrix for the whole row, including
+                // non-multiples of eight and padded software decoder surfaces.
+                let (sy, su, sv) = frame.strides();
+                yuv::yuv420_to_rgb(
+                    &yuv::YuvPlanarImage {
+                        y_plane: frame.y(),
+                        u_plane: frame.u(),
+                        v_plane: frame.v(),
+                        y_stride: sy as u32,
+                        u_stride: su as u32,
+                        v_stride: sv as u32,
+                        width: w as u32,
+                        height: h as u32,
+                    },
+                    &mut rgb,
+                    (w * 3) as u32,
+                    yuv::YuvRange::Limited,
+                    yuv::YuvStandardMatrix::Bt601,
+                )?;
                 Ok(Some((w as u32, h as u32, rgb)))
             }
         }
@@ -247,7 +277,7 @@ impl VideoDecoder {
 pub enum Event {
     Ready,
     PinPrompt,
-    ClientInfo { model: String, name: String },
+    ClientInfo { model: String },
     Negotiating,
     WaitingVideo,
     Connected,
@@ -271,20 +301,24 @@ struct Output {
     active: Arc<AtomicBool>,
 }
 
-type FrameSink = dyn Fn(u32, u32, Vec<u8>, usize) + Send + Sync;
+type FrameSink = dyn Fn(u32, u32, Vec<u8>, usize, std::time::Duration) + Send + Sync;
 
 pub async fn run(
     name: String,
     pin: Option<String>,
     display: Arc<AdaptiveDisplay>,
-    on_frame: impl Fn(u32, u32, Vec<u8>, usize) + Send + Sync + 'static,
+    on_frame: impl Fn(u32, u32, Vec<u8>, usize, std::time::Duration) + Send + Sync + 'static,
     on_status: impl Fn(Event) + Send + Sync + 'static,
     stop: oneshot::Receiver<()>,
 ) -> Result<()> {
     // Dropping this private runtime also closes in-flight video and ancillary
     // sockets. RaopServer::stop alone only signals the RTSP listeners.
     tokio::task::spawn_blocking(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            // Keep connection/control traffic responsive while the ordered
+            // video session is inside the platform decoder.
+            .worker_threads(2)
+            .thread_name("lumaport-airplay")
             .enable_all()
             .build()?;
         runtime.block_on(async move {
@@ -364,37 +398,32 @@ impl AudioHandler for Output {
 
 impl VideoHandler for Output {
     fn video_init(&self) -> Box<dyn VideoSession> {
+        self.video_init_with_model(None)
+    }
+
+    fn video_init_with_model(&self, model: Option<&str>) -> Box<dyn VideoSession> {
         diagnostic("video session requested");
         if !self.active.load(Ordering::Acquire) {
             (self.status)(Event::WaitingVideo);
         }
-        Box::new(Stream {
-            output: self.clone(),
-            decoder: None,
-            nal_width: 4,
-            annex_b: Vec::new(),
-            connected: false,
-            reported: false,
-            ignored: false,
-            received_payload: false,
-        })
-    }
-
-    fn on_client_info(&self, model: &str, name: &str) {
-        (self.status)(Event::ClientInfo {
-            model: model.to_string(),
-            name: name.to_string(),
-        });
+        let mut stream = Stream::new(self.clone());
+        stream.model = model.map(str::to_owned);
+        Box::new(stream)
     }
 
     fn on_pin_prompt(&self) {
-        (self.status)(Event::PinPrompt);
+        if !self.active.load(Ordering::Acquire) {
+            (self.status)(Event::PinPrompt);
+        }
     }
 }
 
 struct Stream {
     output: Output,
+    model: Option<String>,
     decoder: Option<VideoDecoder>,
+    headers: Vec<u8>,
+    await_idr: bool,
     nal_width: usize,
     annex_b: Vec<u8>,
     connected: bool,
@@ -404,6 +433,22 @@ struct Stream {
 }
 
 impl Stream {
+    fn new(output: Output) -> Self {
+        Self {
+            output,
+            model: None,
+            headers: Vec::new(),
+            await_idr: false,
+            decoder: None,
+            nal_width: 4,
+            annex_b: Vec::new(),
+            connected: false,
+            reported: false,
+            ignored: false,
+            received_payload: false,
+        }
+    }
+
     fn disconnect(&mut self) {
         if self.connected {
             self.connected = false;
@@ -413,25 +458,75 @@ impl Stream {
         }
     }
 
+    fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>> {
+        let Some(decoder) = &mut self.decoder else {
+            return Ok(None);
+        };
+        // The native decoders take Annex B by default. A plain 4-byte
+        // length-prefixed picture is already in VideoToolbox's sample format.
+        #[cfg(target_os = "macos")]
+        if let VideoDecoder::Mac(native) = decoder {
+            if self.nal_width == 4 && plain_avcc(data) {
+                match native.decode_avcc(data) {
+                    Ok(frame) => return Ok(frame),
+                    Err(error) => {
+                        payload(data, self.nal_width, &mut self.annex_b)
+                            .context("H.264 数据不完整")?;
+                        return self.switch_decoder(error.into());
+                    }
+                }
+            }
+        }
+        payload(data, self.nal_width, &mut self.annex_b).context("H.264 数据不完整")?;
+        if self.await_idr {
+            if !has_idr(&self.annex_b) {
+                return Ok(None);
+            }
+            self.await_idr = false;
+        }
+        match decoder.picture(&self.annex_b) {
+            Err(error) if !matches!(decoder, VideoDecoder::Software(_)) => {
+                self.switch_decoder(error)
+            }
+            result => result,
+        }
+    }
+
+    // A native decoder can open successfully and still reject the first
+    // picture or lose its device. Never decode dependent frames with empty
+    // references. Reuse the current stream headers and resume at a keyframe.
+    fn switch_decoder(&mut self, cause: anyhow::Error) -> Result<Option<Picture>> {
+        self.decoder = None;
+        let mut backup = VideoDecoder::software(&self.headers).context("备用解码器启动失败")?;
+        self.await_idr = !has_idr(&self.annex_b);
+        if self.await_idr {
+            self.decoder = Some(backup);
+            return Err(cause.context("已切换备用解码器，等待关键帧"));
+        }
+        let picture = backup.picture(&self.annex_b);
+        self.decoder = Some(backup);
+        picture
+    }
+
     fn packet(&mut self, kind: PacketKind, data: &[u8]) -> Result<()> {
         self.annex_b.clear();
         match kind {
             PacketKind::AvcC => {
                 diagnostic("H.264 configuration");
                 self.decoder = None;
-                self.nal_width = config(data, &mut self.annex_b).context("H.264 参数无效")?;
-                self.decoder = Some(VideoDecoder::start(&self.annex_b)?);
+                self.await_idr = false;
+                self.headers.clear();
+                ensure!(data.len() <= 1024 * 1024, "H.264 参数过长");
+                self.nal_width = config(data, &mut self.headers).context("H.264 参数无效")?;
+                self.decoder = Some(VideoDecoder::start(&self.headers)?);
             }
             PacketKind::Payload => {
                 if !self.received_payload {
                     diagnostic("first video payload");
                     self.received_payload = true;
                 }
-                let Some(decoder) = &mut self.decoder else {
-                    return Ok(());
-                };
-                payload(data, self.nal_width, &mut self.annex_b).context("H.264 数据不完整")?;
-                let Some((w, h, rgb)) = decoder.picture(&self.annex_b)? else {
+                let started = std::time::Instant::now();
+                let Some((w, h, rgb)) = self.decode(data)? else {
                     return Ok(());
                 };
                 // A SETUP is not a live phone. Claim the preview only after the
@@ -443,9 +538,14 @@ impl Stream {
                     }
                     self.connected = true;
                     diagnostic("first frame decoded");
+                    if let Some(model) = &self.model {
+                        (self.output.status)(Event::ClientInfo {
+                            model: model.clone(),
+                        });
+                    }
                     (self.output.status)(Event::Connected);
                 }
-                (self.output.frame)(w, h, rgb, data.len());
+                (self.output.frame)(w, h, rgb, data.len(), started.elapsed());
                 self.reported = false;
             }
             PacketKind::HvcC => {
@@ -517,6 +617,28 @@ fn config(data: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     Some(width)
 }
 
+fn has_idr(data: &[u8]) -> bool {
+    data.windows(5)
+        .any(|s| s[..4] == [0, 0, 0, 1] && s[4] & 31 == 5)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn plain_avcc(mut data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > 8 * 1024 * 1024 {
+        return false;
+    }
+    while !data.is_empty() {
+        let Some((unit, rest)) = take_nal(data, 4) else {
+            return false;
+        };
+        if !matches!(unit[0] & 31, 1..=5) {
+            return false;
+        }
+        data = rest;
+    }
+    true
+}
+
 fn payload(mut data: &[u8], width: usize, out: &mut Vec<u8>) -> Option<()> {
     if data.is_empty() || data.len() > 8 * 1024 * 1024 {
         return None;
@@ -527,17 +649,25 @@ fn payload(mut data: &[u8], width: usize, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-fn nal<'a>(data: &'a [u8], width: usize, out: &mut Vec<u8>) -> Option<&'a [u8]> {
+fn take_nal(data: &[u8], width: usize) -> Option<(&[u8], &[u8])> {
     let (prefix, data) = data.split_at_checked(width)?;
     let size = prefix.iter().fold(0usize, |n, &b| n * 256 + b as usize);
     if size == 0 {
         return None;
     }
-    let (unit, rest) = data.split_at_checked(size)?;
+    data.split_at_checked(size)
+}
+
+fn nal<'a>(data: &'a [u8], width: usize, out: &mut Vec<u8>) -> Option<&'a [u8]> {
+    let (unit, rest) = take_nal(data, width)?;
     out.extend_from_slice(&[0, 0, 0, 1]);
     out.extend_from_slice(unit);
     Some(rest)
 }
+
+#[cfg(any(test, debug_assertions))]
+#[path = "receiver/test_stream.rs"]
+pub(crate) mod test_stream;
 
 #[cfg(test)]
 #[path = "receiver/tests.rs"]

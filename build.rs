@@ -24,6 +24,7 @@ fn pixel(x: f64, y: f64) -> [u8; 4] {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/receiver/nv12.h");
     let firmware = "firmware/tapveo-xiao-esp32s3-v0.4.1.bin";
     println!("cargo:rerun-if-changed={firmware}");
     assert!(
@@ -38,7 +39,6 @@ fn main() {
         }
     }
     fs::write(out.join("icon.rgba"), &rgba).unwrap();
-    #[cfg(target_os = "macos")]
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
         println!("cargo:rerun-if-changed=src/receiver/vt.c");
         cc::Build::new()
@@ -49,11 +49,10 @@ fn main() {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
-    #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
         println!("cargo:rerun-if-changed=src/receiver/mf.cpp");
-        cc::Build::new()
-            .cpp(true)
+        let mut mf = cc::Build::new();
+        mf.cpp(true)
             .cpp_link_stdlib(None)
             .opt_level(3)
             .flag_if_supported("-fno-exceptions")
@@ -65,10 +64,13 @@ fn main() {
         }
         if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "gnu" {
             for lib in ["libstdc++.a", "libwinpthread.a"] {
-                let res = std::process::Command::new("g++")
+                let res = mf
+                    .get_compiler()
+                    .to_command()
                     .arg(format!("-print-file-name={lib}"))
                     .output()
                     .unwrap();
+                assert!(res.status.success(), "Cannot locate {lib}");
                 let path = String::from_utf8(res.stdout).unwrap();
                 fs::copy(path.trim(), out.join(lib)).unwrap();
             }
