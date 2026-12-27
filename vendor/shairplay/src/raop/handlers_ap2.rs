@@ -604,6 +604,8 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
         if let Some(vh) = &conn.shared.video_handler {
             let model = dict.get("model").and_then(|v| v.as_string()).unwrap_or("");
             let name = dict.get("name").and_then(|v| v.as_string()).unwrap_or("");
+            // Never apply an unrelated sender's metadata to an established stream.
+            conn.client_model = (1..=48).contains(&model.len()).then(|| model.to_owned());
             if !model.is_empty() || !name.is_empty() {
                 vh.on_client_info(model, name);
             }
@@ -1077,7 +1079,7 @@ fn setup_stream_video(
     tracing::info!(video_port, "Video stream TCP port opened");
 
     if let Some(vh) = &conn.shared.video_handler {
-        let session = vh.video_init();
+        let session = vh.video_init_with_model(conn.client_model.as_deref());
         tokio::spawn(crate::raop::video_stream::run(listener, cipher, session));
     }
 

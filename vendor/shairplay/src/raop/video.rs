@@ -37,6 +37,11 @@ pub trait VideoHandler: Send + Sync + 'static {
     /// Called when a new video stream is established.
     fn video_init(&self) -> Box<dyn VideoSession>;
 
+    /// Model from this video connection only. Older receivers can ignore it.
+    fn video_init_with_model(&self, _model: Option<&str>) -> Box<dyn VideoSession> {
+        self.video_init()
+    }
+
     /// Called when SETUP reports the connecting client's Apple model identifier
     /// (e.g. `"iPhone17,2"`) and device display name.
     fn on_client_info(&self, _model: &str, _name: &str) {}

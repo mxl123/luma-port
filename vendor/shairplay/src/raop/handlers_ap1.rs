@@ -61,6 +61,8 @@ pub(crate) struct RaopConnection {
     pub(crate) ekey: Option<[u8; 16]>,
     #[cfg(feature = "video")]
     pub(crate) eiv: Option<[u8; 16]>,
+    #[cfg(feature = "video")]
+    pub(crate) client_model: Option<String>,
     #[cfg(feature = "hls")]
     pub(crate) hls_state: std::sync::Arc<std::sync::Mutex<crate::raop::hls::HlsState>>,
 }

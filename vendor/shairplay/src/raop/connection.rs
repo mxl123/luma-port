@@ -130,6 +130,8 @@ fn new_raop_connection(
         ekey: None,
         #[cfg(feature = "video")]
         eiv: None,
+        #[cfg(feature = "video")]
+        client_model: None,
         #[cfg(feature = "hls")]
         hls_state: crate::raop::hls::HlsState::new(),
         shared,
