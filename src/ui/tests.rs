@@ -112,6 +112,73 @@ fn preview_pixels_match_egui_at_unaligned_widths() {
     }
 }
 
+#[test]
+fn reduced_texture_averages_all_four_rgb_samples_even_at_vector_tails() {
+    for w in (2usize..=62).step_by(2).chain([608, 860, 884, 1920]) {
+        let h = 10;
+        let pixels: Vec<u8> = (0..w * h * 3)
+            .map(|i| (i.wrapping_mul(97) ^ (i >> 2)) as u8)
+            .collect();
+        let mut rgba = vec![0; w * h];
+        super::reduce::half(&pixels, &mut rgba, w);
+        for (index, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            let y = index / (w / 2);
+            let x = index % (w / 2);
+            let first = (2 * y * w + 2 * x) * 3;
+            let channel = |c: usize| {
+                let sum: u16 = [0, 3, w * 3, w * 3 + 3]
+                    .iter()
+                    .map(|offset| u16::from(pixels[first + c + offset]))
+                    .sum();
+                ((sum + 2) / 4) as u8
+            };
+            assert_eq!(
+                pixel,
+                &[channel(0), channel(1), channel(2), 255],
+                "width {w}, index {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reducing_the_preview_keeps_the_approved_original_and_resizes_while_idle() -> Result<()> {
+    let mut app = desktop();
+    let (w, h) = (884, 1920);
+    let pixels = iphone_mcp_vision::synth::background(w, h, 24).into_raw();
+    app.hub.video.publish(w, h, pixels.clone());
+    pass(&mut app, vec![]);
+    assert_eq!(app.preview.as_ref().unwrap().size(), [442, 960]);
+    let report = app.report()["preview"].clone();
+    let frame = app.hub.video.latest()?;
+    assert_eq!(frame.rgb.as_raw(), &pixels);
+    let copied = app
+        .ctx
+        .clone()
+        .run(RawInput::default(), |ctx| app.copy_frame(ctx));
+    let expected = ColorImage::from_rgb([884, 1920], &pixels);
+    assert!(copied
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| { matches!(c, OutputCommand::CopyImage(image) if image == &expected) }));
+    // Moving an idle window onto a HiDPI screen must restore the original
+    // without waiting for another frame or double-counting a UI update.
+    app.ctx.set_pixels_per_point(2.);
+    pass(&mut app, vec![]);
+    pass(&mut app, vec![]);
+    assert_eq!(app.preview.as_ref().unwrap().size(), [884, 1920]);
+    assert_eq!(app.report()["preview"], report);
+    app.ctx.set_pixels_per_point(1.);
+    pass(&mut app, vec![]);
+    pass(&mut app, vec![]);
+    assert_eq!(app.preview.as_ref().unwrap().size(), [442, 960]);
+    app.hub.video.publish(885, 1921, vec![25; 885 * 1921 * 3]);
+    pass(&mut app, vec![]);
+    assert_eq!(app.preview.as_ref().unwrap().size(), [885, 1921]);
+    Ok(())
+}
+
 struct Preview {
     app: Desktop,
     rx: Receiver<String>,
@@ -159,6 +226,48 @@ impl Preview {
         self.app.hub.control.disconnect()?;
         self.worker.join().unwrap()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_downsampling_does_not_change_esp_motion_or_clicks() -> Result<()> {
+    async fn run(multiplier: u32) -> Result<Vec<String>> {
+        let mut p = Preview::new()?;
+        let (w, h) = (414 * multiplier, 736 * multiplier);
+        p.app
+            .hub
+            .video
+            .publish(w, h, vec![50; w as usize * h as usize * 3]);
+        let at = pos2(517., 213.);
+        p.events(vec![Event::PointerMoved(at)]);
+        let size = p.app.preview.as_ref().unwrap().size();
+        assert_eq!(
+            size,
+            if multiplier == 1 {
+                [414, 736]
+            } else {
+                [621, 1104]
+            }
+        );
+        p.events(vec![button(at, true), button(at, false)]);
+        p.idle().await;
+        let frames: Vec<_> = p
+            .finish()?
+            .into_iter()
+            .filter(|v| v.starts_with("move ") || v.starts_with("click "))
+            .collect();
+        assert!(frames.iter().any(|s| s.starts_with("move ")), "{frames:?}");
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|s| s.starts_with("click left"))
+                .count(),
+            1,
+            "{frames:?}"
+        );
+        Ok(frames)
+    }
+    assert_eq!(run(1).await?, run(3).await?);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -151,20 +151,6 @@ impl Desktop {
         mut entrance: f32,
     ) {
         let dims = f.rgb.dimensions();
-        if self.seq != f.seq {
-            let img = preview_image(dims.0, dims.1, f.rgb.as_raw());
-            if let Some(t) = &mut self.preview {
-                if t.size() == img.size {
-                    t.set_partial([0, 0], img, TextureOptions::LINEAR);
-                } else {
-                    t.set(img, TextureOptions::LINEAR);
-                }
-            } else {
-                self.preview = Some(ui.ctx().load_texture("mirror", img, TextureOptions::LINEAR));
-            }
-            self.seq = f.seq;
-            self.preview_window.register(f);
-        }
         let short = view.height() < 450.;
         let pad = if short { 8. } else { 18. };
         let height = if short { 34. } else { 40. };
@@ -175,6 +161,39 @@ impl Desktop {
         let original = vec2(dims.0 as f32, dims.1 as f32);
         let scale = (space.width() / original.x).min(space.height() / original.y);
         let target = Rect::from_center_size(space.center(), original * scale);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        // With at least 2.5 source pixels per physical pixel a bilinear sample misses
+        // detail between taps. Prefilter once and upload 1/4 of the bytes.
+        // Size against the settled viewport so the entrance animation cannot
+        // trigger a second texture allocation. Pointer mapping always uses the original.
+        let mut size = [dims.0 as usize, dims.1 as usize];
+        let reduce = scale * ppp <= 0.4 && dims.0.is_multiple_of(2) && dims.1.is_multiple_of(2);
+        if reduce {
+            size = size.map(|n| n / 2);
+        }
+        let new_frame = self.seq != f.seq;
+        if new_frame || self.preview.as_ref().is_none_or(|t| t.size() != size) {
+            let img = if reduce {
+                let mut img = ColorImage::filled(size, Color32::TRANSPARENT);
+                super::reduce::half(f.rgb.as_raw(), img.as_raw_mut(), dims.0 as usize);
+                img
+            } else {
+                preview_image(dims.0, dims.1, f.rgb.as_raw())
+            };
+            if let Some(t) = &mut self.preview {
+                if t.size() == size {
+                    t.set_partial([0, 0], img, TextureOptions::LINEAR);
+                } else {
+                    t.set(img, TextureOptions::LINEAR);
+                }
+            } else {
+                self.preview = Some(ui.ctx().load_texture("mirror", img, TextureOptions::LINEAR));
+            }
+            if new_frame {
+                self.seq = f.seq;
+                self.preview_window.register(f);
+            }
+        }
         // The input surface must be stable before a press. A moving shell
         // should never keep a gesture from reaching the board.
         if entrance < 1.
@@ -187,7 +206,6 @@ impl Desktop {
             self.motion.settle_preview();
             entrance = 1.;
         }
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
         let snap = |v: f32| (v * ppp).round() / ppp;
         let raw = Rect::from_center_size(
             target.center() + vec2(0., 12. * (1. - entrance)),

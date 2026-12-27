@@ -11,6 +11,7 @@ mod mac_activity;
 mod motion;
 use jobs::Task;
 mod panel;
+mod reduce;
 mod stage;
 #[cfg(test)]
 pub(crate) mod tests;
