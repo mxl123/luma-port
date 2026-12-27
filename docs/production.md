@@ -2,6 +2,22 @@
 
 本地构建是候选版。桌面端继续使用 ESP32 模拟键鼠，未改动 Tapveo v0.4.1 固件。镜像、板端控制和手机 HID 可独立断开，必须核对控制板配对的手机与预览相同。建议先在专用测试手机和可信局域网完成以下记录。缺少的实机数据留空，不能用模拟板、Wine 或其他版本的结果代填。
 
+## 0.2.0 候选版交接
+
+已推送到 `feature/lumaport-responsive`。本轮仅保留测试构建，未发布 GitHub Release。桌面端继续使用 ESP32-S3 模拟键鼠。以下结果不能代替手机和控制板的实机验收。
+
+- [第 10 次构建](https://github.com/mxl123/luma-port/actions/runs/52071774770) 对应 [ddf238d](https://github.com/mxl123/luma-port/commit/ddf238d665c486f5793edd55555fbb02d2413c48)，包含离线测量页。交接时 Windows Server 2025 已通过 78 项默认测试、600 帧回放、解压启动、窗口命中、18 个 MCP 工具与正常退出检查。Windows x64 ZIP 的 SHA-256 为 `8b450612c46ad29e306aa5fcd1bcd2d9633c37906dbb4e0eec54134fd2569a53`。Mac 构建结果以该页为准。
+- [第 9 次构建](https://github.com/mxl123/luma-port/actions/runs/52070506240) 已在两个平台通过，桌面程序源码与第 10 次相同。两个截图客户端并发时，600 帧合成回放均追上最后一帧。两轮 Windows 从计划送帧到无窗口预览的 P95 分别为 6.02 和 10.01 ms。第 9 次 Intel Mac 为 120.24 ms，发送前额外等待 P95 为 111.36 ms，解码 P95 为 6.29 ms。各项分位数不可相加。本机 M1 Max 同参数四轮 P95 为 7.51 至 11.52 ms，含两轮 Rosetta。远端长等待的原因仍需复核。
+- [性能记录与命令](performance.md)涵盖模拟板、合成窗口与并发截图。本地 Apple 芯片、Rosetta 和 Windows GNU（Wine）各通过 78 项，另有 Tapveo 工作区 289 项、Python 12 项和测量页 6 项。7 项默认跳过的测试包含硬件测试与按需运行的性能测试。
+
+### 下一轮先核对这些项目
+
+- [ ] 查看第 10 次 Mac 构建和回放日志，对照 `carried`、`wait_overrun`、`decode` 和 `schedule_to_ui`。检查切到后台、系统繁忙或省电时的长停顿，分别记录正常窗口、最小化与恢复后的表现。
+- [ ] 补跑长测。在[持续回放命令](performance.md#复测)中设置 `LUMAPORT_BENCH_FPS=30` 和 `LUMAPORT_BENCH_FRAMES=36000`，各运行 20 分钟，核对最终序号、停顿恢复、P95、最大间隔和内存趋势。本轮交接未将未完成的长测计为通过。
+- [ ] 用真实 ESP32 和 iPhone 按下方矩阵核对两条 HID 链路、校准、暂停释放、断开重连与点击命中。用[逐帧测量页](measure.html)记录手机响应和电脑回显。
+- [ ] 在原生 Windows 10/11 与 Apple 芯片、Intel Mac 真机复测。核对高分屏、窗口贴靠、图形后端、媒体解码与无开发环境启动。
+- [ ] 复核 GPL 和第三方分发要求，完成发行签名、macOS 公证及干净系统复测后再决定放行。
+
 ## 验收矩阵
 
 每行都要记录安装包 SHA-256、代码提交、系统版本、手机与 iOS 版本、辅助触控设置、坐标尺寸、实收画面尺寸与帧率、接收模式、固件版本、网络和时间。Windows 优先覆盖原生 Media Foundation，另测缺少系统媒体功能时的回退。macOS 的通用包在 Apple 芯片和 Intel 实机分别测试。
