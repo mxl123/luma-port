@@ -29,6 +29,8 @@ impl Desktop {
             }
             let label = if self.device.is_some() {
                 "ESP32 已连接"
+            } else if self.prefs.reconnect.is_some() {
+                "ESP32 重连中"
             } else {
                 "连接 ESP32"
             };

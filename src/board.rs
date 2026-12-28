@@ -2,7 +2,9 @@
 //! the UI thread while the regular HID session has released its serial port.
 
 mod flash;
+mod usb;
 pub use flash::{flash, FIRMWARE_VERSION};
+pub use usb::{open_usb, UsbTarget};
 
 use anyhow::{bail, ensure, Context, Result};
 use iphone_mcp_link::{

@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Task {
     CheckRoute,
     Connect,
+    Reconnect,
     Disconnect,
     AutoCalibrate,
     Calibrate,
@@ -28,6 +29,7 @@ impl Task {
         match self {
             Self::CheckRoute => "正在等待配对",
             Self::Connect => "正在连接",
+            Self::Reconnect => "正在自动重连",
             Self::Disconnect => "正在释放连接",
             Self::AutoCalibrate => "正在自动校准指针",
             Self::Calibrate => "正在校准指针",
@@ -65,7 +67,7 @@ impl Desktop {
         }
         self.task = Some(label);
         self.task_start = Instant::now();
-        if label != Task::CheckRoute {
+        if !matches!(label, Task::CheckRoute | Task::Reconnect) {
             self.error = None;
         }
         let tx = self.tx.clone();
@@ -100,20 +102,19 @@ impl Desktop {
     }
 
     pub(super) fn connect(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        self.forget_board();
         let link = if self.wifi {
             Link::Tcp {
                 address: self.board.address.trim().to_owned(),
                 token: self.board.key.clone(),
             }
         } else {
-            Link::Serial(Some(self.board.port.clone()))
+            Link::Serial(self.board.port.clone())
         };
-        let size = self.size;
-        let hub = self.hub.clone();
-        self.job(Task::Connect, move || {
-            let val = hub.control.connect(link, size.0, size.1)?;
-            Ok(Outcome::Connected(val, size))
-        });
+        self.open_board(link, Task::Connect);
     }
 
     pub(super) fn apply_size(&mut self, size: Size, automatic: bool) {
@@ -145,6 +146,10 @@ impl Desktop {
     }
 
     pub(super) fn disconnect(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        self.forget_board();
         let c = self.hub.control.clone();
         self.job(Task::Disconnect, move || {
             c.disconnect()?;
@@ -230,6 +235,11 @@ impl Desktop {
         if self.task.is_some() {
             return;
         }
+        // Provisioning can replace the identity or the remote endpoint.
+        // Never transfer a saved connection to the newly configured board.
+        if matches!(kind, "wifi" | "flash") {
+            self.forget_board();
+        }
         let c = self.hub.control.clone();
         let port = self.board.port.clone();
         let previous = self.device.take();
@@ -298,6 +308,7 @@ impl Desktop {
         self.board.expanded = false;
         self.board.pointer_open = false;
         self.device = None;
+        self.board.restored = false;
         self.route_check = None;
         self.auto_cal_attempt = None;
         self.auto_cal_note = None;
@@ -348,6 +359,9 @@ impl Desktop {
         ) {
             if prior == Some(Task::Connect) {
                 "控制板连接失败。请检查 USB 数据线、串口占用或 Wi-Fi 地址。"
+            } else if self.prefs.reconnect.is_some() {
+                self.clear_device();
+                "已失去控制板连接。请先核对手机上的执行结果，避免重复操作。"
             } else {
                 self.clear_device();
                 "已失去控制板连接。请检查数据线或网络并重新连接。"

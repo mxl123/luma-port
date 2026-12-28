@@ -61,6 +61,8 @@ In Controls (操控), double-click the scroll speed slider to reset it to 100%. 
 
 **Closing the window keeps an active mirror running.** A separate receiver holds the AirPlay connection and decodes frames while the desktop is closed. Open the app again to resume. Click Stop Receiving (停止接收) or stop mirroring on the phone before handling private content. You can also run the desktop executable with `--stop-receiver`. The idle receiver exits when no desktop or active mirror remains.
 
+After a successful connection the desktop remembers the board. It automatically reconnects on startup and after link loss, verifying the USB identity or using the saved Wi-Fi endpoint and token. Choose Disconnect (断开) or Stop reconnecting (停止自动重连) to cancel until the next manual connection. The phone must still be paired with the board for Bluetooth input.
+
 ## Connect an AI client
 
 Open Settings (设置), switch to the MCP tab and copy the full URL, JSON configuration or Codex TOML. Use a client that supports **Streamable HTTP** on the same computer. The server listens only on `127.0.0.1` and uses port `17861` by default.
@@ -116,7 +118,7 @@ These measurements cover consecutive taps on one device with LumaPort 0.1.1 over
 ## Access and privacy
 
 - **Treat the full MCP URL as a credential.** Any local program with the URL can read the mirrored screen. Once the board is connected, it can also send input. Keep secrets out of shared configurations, logs and screenshots. AI clients may send images to their model providers.
-- Pause Control (暂停操控) blocks new input from all clients. Commands already sent to the firmware may finish. Screenshots remain available while paused. Closing the window shuts down MCP and board control. Reconnect the board and reauthorize fast taps when needed.
+- Pause Control (暂停操控) blocks new input from all clients and survives restarts. Commands already sent to the firmware may finish. Screenshots remain available while paused. Closing the window shuts down MCP and board control. Reopening restores the board connection without replaying input. Fast taps still require fresh approval.
 - The app stores the MCP secret, pairing PIN and board connection key in `.config/lumaport/settings.json` under your home directory without additional encryption. Wi-Fi commands travel in plaintext after authentication. Use trusted networks and control only devices you have permission to operate.
 
 ## Run from source

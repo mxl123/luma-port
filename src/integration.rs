@@ -262,6 +262,23 @@ fn board(hub: &Hub) -> Result<thread::JoinHandle<Result<Vec<String>>>> {
     watched_board(hub, |_| {})
 }
 
+pub(crate) fn board_handshake(mut socket: TcpStream) -> Result<BufReader<TcpStream>> {
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_nodelay(true)?;
+    socket.write_all(b"# auth_required nonce=00112233445566778899aabbccddeeff\n")?;
+    let mut reader = BufReader::new(socket);
+    let mut auth = String::new();
+    reader.read_line(&mut auth)?;
+    ensure!(
+        auth.trim_end() == "auth a46843faa15f961afff7c46288754e1b7c07f06b64770ee7ca35c5ef8157d2a3",
+        "unexpected challenge response"
+    );
+    reader
+        .get_mut()
+        .write_all(b"ok auth\n# hello fw=iphone-mcp\n")?;
+    Ok(reader)
+}
+
 pub(crate) fn watched_board(
     hub: &Hub,
     on_command: impl Fn(&str) + Send + 'static,
@@ -270,21 +287,7 @@ pub(crate) fn watched_board(
     let address = listener.local_addr()?.to_string();
     let video = hub.video.clone();
     let worker = thread::spawn(move || -> Result<_> {
-        let (mut socket, _) = listener.accept()?;
-        socket.set_read_timeout(Some(TIMEOUT))?;
-        socket.set_nodelay(true)?;
-        socket.write_all(b"# auth_required nonce=00112233445566778899aabbccddeeff\n")?;
-        let mut reader = BufReader::new(socket);
-        let mut auth = String::new();
-        reader.read_line(&mut auth)?;
-        ensure!(
-            auth.trim_end()
-                == "auth a46843faa15f961afff7c46288754e1b7c07f06b64770ee7ca35c5ef8157d2a3",
-            "unexpected challenge response"
-        );
-        reader
-            .get_mut()
-            .write_all(b"ok auth\n# hello fw=iphone-mcp\n")?;
+        let mut reader = board_handshake(listener.accept()?.0)?;
         let mut received = Vec::new();
         loop {
             let mut command = String::new();
@@ -550,7 +553,7 @@ async fn read_only_usb_status() -> Result<()> {
             "Firmware {} / Wi-Fi {} / TCP {}",
             info.version, info.wifi, info.tcp
         );
-        let status = hub.control.connect(Link::Serial(Some(path)), 414, 736)?;
+        let (status, _) = hub.control.connect(Link::Serial(path), 414, 736)?;
         println!("HID route {} / BLE {}", status["route"], status["ble"]);
         let mut c = Client::open(port)?;
         c.initialize()?;

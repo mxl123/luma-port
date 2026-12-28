@@ -177,6 +177,11 @@ pub(super) fn ensure_running(start: &Startup) -> Result<Endpoint> {
         return Ok(ep);
     }
     let mut command = Command::new(executable(&start.dir)?);
+    // A smoke receiver must never open the wildcard UDP timing ports.
+    // CI already disables mDNS in shairplay. Only the child needs this flag.
+    if std::env::var("CI").is_ok() {
+        command.env("SHAIRPLAY_NO_PTP", "1");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};

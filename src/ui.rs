@@ -11,6 +11,7 @@ pub(crate) mod mac_activity;
 mod motion;
 use jobs::Task;
 mod panel;
+mod reconnect;
 mod reduce;
 mod stage;
 #[cfg(test)]
@@ -23,7 +24,7 @@ use crate::{
     board,
     control::Link,
     mcp, receiver,
-    settings::{secret, Settings},
+    settings::{secret, Reconnect, Settings},
     video::Size,
     Hub,
 };
@@ -48,6 +49,7 @@ enum Page {
 }
 
 enum Outcome {
+    Linked(Value, Size, Option<Reconnect>),
     Connected(Value, Size),
     Disconnected,
     Board(board::Info),
@@ -66,6 +68,8 @@ enum Msg {
 
 #[derive(Default)]
 struct BoardUi {
+    retry: reconnect::Retry,
+    restored: bool,
     ports: Vec<board::Port>,
     scanning: bool,
     expanded: bool,
@@ -229,6 +233,20 @@ impl Desktop {
         app.start_mcp();
         app.start_air(&cc.egui_ctx);
         app.scan();
+        // One-time setup for launchers migrating an already selected board.
+        // An existing remembered identity always takes precedence.
+        if app.writer.is_some() && app.prefs.reconnect.is_none() {
+            let mut args = std::env::args_os().skip(1);
+            if args.next().is_some_and(|arg| arg == "--connect-usb") {
+                if let Some(port) = args
+                    .next()
+                    .and_then(|arg| arg.into_string().ok())
+                    .filter(|port| !port.trim().is_empty())
+                {
+                    app.open_board(Link::Serial(port), Task::Reconnect);
+                }
+            }
+        }
         Box::new(app)
     }
 
@@ -243,6 +261,8 @@ impl Desktop {
             ctx.all_styles_mut(|s| s.animation_time = 0.);
         }
         let hub = Hub::new(dir, prefs.size);
+        hub.control.set_paused(prefs.paused);
+        let wifi = matches!(prefs.reconnect, Some(Reconnect::Wifi));
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             tx,
@@ -274,7 +294,7 @@ impl Desktop {
             task: None,
             task_start: Instant::now(),
             route_check: None,
-            wifi: false,
+            wifi,
             device: None,
             detected_model: None,
             suggested: None,
@@ -456,6 +476,7 @@ impl Desktop {
                 d["calibrated"] != true && matches!(d["route"].as_str(), Some("ble" | "usb"))
             });
             if needs_cal
+                && !self.board.restored
                 && !self.hub.control.paused()
                 && !frame.map(self.size).landscape()
                 && self.auto_cal_attempt != Some((frame.epoch, self.size))
@@ -565,6 +586,11 @@ impl Desktop {
                         self.manual_size_override = true;
                     }
                     match res {
+                        Err(e) if prior == Some(Task::Reconnect) => self.retry_failed(&e),
+                        Err(_) if prior == Some(Task::CheckRoute) => {
+                            // Busy input takes priority. A transport failure is
+                            // handled below through Control::take_link_loss.
+                        }
                         Err(e) => {
                             self.handle_job_error(prior, &e);
                             if prior == Some(Task::Type) {
@@ -586,22 +612,14 @@ impl Desktop {
                                 }
                             }
                         }
-                        Ok(Outcome::Connected(data, size)) => {
-                            self.route_check = (data["route"] == "none").then(Instant::now);
-                            let save_link = prior == Some(Task::Connect) && self.wifi;
-                            if save_link {
-                                self.prefs.address = self.board.address.trim().to_owned();
-                                self.prefs.board_key = self.board.key.clone();
-                            }
-                            if save_link || self.prefs.size != size {
-                                self.prefs.size = size;
-                                self.save();
-                            }
+                        Ok(Outcome::Linked(data, size, target)) => {
+                            self.linked(data, size, target, prior == Some(Task::Reconnect));
+                        }
+                        Ok(Outcome::Connected(data, _)) if prior == Some(Task::CheckRoute) => {
                             self.device = Some(data);
-                            self.size = size;
-                            self.synced_size = size;
-                            self.profiles = self.hub.control.profiles();
-                            self.auto_cal_note = None;
+                        }
+                        Ok(Outcome::Connected(data, size)) => {
+                            self.update_device(data, size);
                             if prior == Some(Task::AutoCalibrate) {
                                 self.toast("指针已自动校准");
                             } else if prior == Some(Task::Calibrate) {
@@ -673,6 +691,7 @@ impl eframe::App for Desktop {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_pointer();
+        self.sync_pause();
         self.hub.control.set_paused(true);
         // Drop the subscription, leaving the phone's AirPlay socket alone.
         self.stop.take();
@@ -704,14 +723,11 @@ impl Desktop {
             self.save();
         }
         self.poll();
+        self.sync_pause();
         if self.panel != Some(Page::Desk) || ctx.input(|i| !i.focused || i.pointer.any_pressed()) {
             self.refocus_text = false;
         }
-        if self.hub.control.take_link_loss() && self.device.is_some() {
-            self.clear_device();
-            self.error
-                .get_or_insert_with(|| "控制板连接已断开，请重新连接。".into());
-        }
+        self.check_board();
         if self
             .board
             .last_scan
@@ -721,15 +737,6 @@ impl Desktop {
                 || (self.panel == Some(Page::Desk) && self.device.is_none() && !self.wifi))
         {
             self.refresh_ports(false);
-        }
-        if self.device.is_some()
-            && self.task.is_none()
-            && self
-                .route_check
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
-        {
-            self.route_check = Some(Instant::now());
-            self.action("check_route", json!({}));
         }
         self.maybe_auto_adapt();
         self.sync_input();

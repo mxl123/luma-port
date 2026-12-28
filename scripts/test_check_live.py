@@ -40,6 +40,9 @@ class LiveCheck(unittest.TestCase):
                         output = dict(paused=True)
                     elif name == "screen_info":
                         output = dict(width=414, height=736)
+                    elif name == "status":
+                        output = dict(route={"unpaired": "none", "invalid": "bad"}.get(test.mode, "ble"),
+                                      calibrated=True, endpoint="private-endpoint")
                     else:
                         test.assertEqual(name, "stream_status")
                         output = dict(connected=test.mode != "offline", epoch=3, seq=57,
@@ -82,6 +85,19 @@ class LiveCheck(unittest.TestCase):
         self.assertIsNone(result["stream_epoch"])
         self.assertIsNone(result["latest_seq"])
         self.assertIsNone(result["sampled_decode_ms"])
+
+    def test_board_check_is_opt_in_and_distinguishes_an_unpaired_phone(self):
+        result = check_live.check(self.settings, 0, require_board=True)
+        self.assertEqual(self.calls, ["screen_info", "safety_status", "stream_status", "status"])
+        self.assertEqual(result["board_route"], "ble")
+        self.assertTrue(result["calibrated"])
+        self.assertNotIn("private-endpoint", json.dumps(result))
+        self.assertNotIn(self.key, json.dumps(result))
+        self.mode = "unpaired"
+        self.assertEqual(check_live.check(self.settings, 0, require_board=True)["board_route"], "none")
+        self.mode = "invalid"
+        with self.assertRaisesRegex(RuntimeError, "Invalid board route"):
+            check_live.check(self.settings, 0, require_board=True)
 
     def test_unexpected_tools_and_error_do_not_echo_response(self):
         for self.mode in ("missing", "error"):

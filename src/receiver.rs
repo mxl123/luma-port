@@ -367,9 +367,15 @@ fn make_server(
         !name.trim().is_empty() && name.len() <= 50 && !name.contains(char::is_control),
         "投屏名称应为 1–50 字节"
     );
+    let mut bind = shairplay::BindConfig::new().port(47100);
+    if std::env::var("CI").is_ok() {
+        // Suppressing discovery alone still leaves a network-facing listener
+        // per test profile, and Windows prompts for every new binary path.
+        bind = bind.addrs([std::net::Ipv4Addr::LOCALHOST.into()]);
+    }
     let mut builder = RaopServer::builder()
         .name(name)
-        .port(47100)
+        .bind(bind)
         .display_config(display);
     if let Some(code) = pin {
         ensure!(

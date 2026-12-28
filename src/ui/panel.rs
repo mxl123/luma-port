@@ -201,6 +201,8 @@ impl Desktop {
         }
         let status = if self.device.is_some() {
             "等待手机配对"
+        } else if self.prefs.reconnect.is_some() {
+            "自动重连中"
         } else if self.task == Some(Task::Connect) {
             "连接中"
         } else {
@@ -210,6 +212,19 @@ impl Desktop {
         if self.device.is_some() {
             note(ui, "请在 iPhone 蓝牙设置中配对，再检查连接。");
             self.board_details(ui);
+            return;
+        }
+        if let Some(target) = &self.prefs.reconnect {
+            note(
+                ui,
+                match target {
+                    Reconnect::Usb(_) => "等待上次连接的 USB 控制板，请检查数据线。",
+                    Reconnect::Wifi => "等待上次连接的 Wi-Fi 控制板，请检查网络。",
+                },
+            );
+            if ui.add_enabled(idle, Button::new("停止自动重连")).clicked() {
+                self.forget_board();
+            }
             return;
         }
         ui.add_enabled_ui(idle, |ui| {
@@ -240,6 +255,8 @@ impl Desktop {
                 note(ui, "首次使用，请在「设置」中通过 USB 配置 Wi-Fi。");
             } else if !self.wifi && self.board.ports.is_empty() {
                 note(ui, "用 USB 数据线接入控制板，插入后自动检测。");
+            } else if valid {
+                note(ui, "下次启动时自动重连。手动断开后停止重连。");
             }
         });
     }

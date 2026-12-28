@@ -29,29 +29,16 @@ pub use profile::{
 };
 
 pub enum Link {
-    Serial(Option<String>),
+    Serial(String),
+    KnownUsb(crate::board::UsbTarget),
     Tcp { address: String, token: String },
 }
 
 impl Link {
-    fn open(self) -> Result<Client> {
-        Ok(match self {
-            Self::Serial(port) => {
-                let path = match port.filter(|p| !p.trim().is_empty()) {
-                    Some(path) => path,
-                    None => {
-                        let mut boards = iphone_mcp_link::discover::list_ports()
-                            .into_iter()
-                            .filter(|p| p.is_firmware());
-                        let first = boards
-                            .next()
-                            .context("未发现运行 Tapveo 固件的 ESP32，请检查 USB 数据线和固件")?;
-                        ensure!(boards.next().is_none(), "发现多块控制板，请手动选定串口");
-                        first.path
-                    }
-                };
-                Client::serial(Some(path))
-            }
+    fn open(self) -> Result<(Client, Option<crate::board::UsbTarget>)> {
+        match self {
+            Self::Serial(port) => crate::board::open_usb(&port, None),
+            Self::KnownUsb(target) => crate::board::open_usb(&target.port, Some(&target)),
             Self::Tcp { address, token } => {
                 ensure!(
                     !address.trim().is_empty(),
@@ -61,9 +48,9 @@ impl Link {
                     !token.is_empty() && token.len() <= 128,
                     "请填写设备的 Wi-Fi 控制令牌"
                 );
-                Client::tcp_with_token(address.trim(), Some(token))
+                Ok((Client::tcp_with_token(address.trim(), Some(token)), None))
             }
-        })
+        }
     }
 }
 
@@ -307,8 +294,15 @@ impl Control {
         Ok(())
     }
 
-    pub fn connect(&self, link: Link, width: u32, height: u32) -> Result<Value> {
-        self.connect_with(|| link.open(), width, height)
+    pub fn connect(
+        &self,
+        link: Link,
+        width: u32,
+        height: u32,
+    ) -> Result<(Value, Option<crate::board::UsbTarget>)> {
+        let (client, usb) = link.open()?;
+        let status = self.connect_with(|| Ok(client), width, height)?;
+        Ok((status, usb))
     }
 
     fn connect_with(

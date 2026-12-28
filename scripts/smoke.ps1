@@ -8,6 +8,16 @@ if ((Get-Process -Name LumaPort,LumaPort-Receiver -ErrorAction SilentlyContinue)
 }
 $config = Join-Path $HOME '.config/lumaport/settings.json'
 $endpoint = Join-Path $HOME '.config/lumaport/receiver.json'
+if (Test-Path -LiteralPath $config) {
+    try {
+        $savedBoard = (Get-Content -Raw -LiteralPath $config | ConvertFrom-Json).reconnect
+    } catch {
+        throw 'Cannot verify that board auto-reconnect is off. Use an isolated test profile.'
+    }
+    if ($null -ne $savedBoard) {
+        throw 'This profile would reconnect a board. Run the smoke test in an isolated test profile.'
+    }
+}
 # A visible input-method window can be picked as Process.MainWindowHandle.
 # Only address the titled, visible desktop window in the process we started.
 Add-Type -TypeDefinition @'
@@ -44,7 +54,18 @@ public static class LumaPortDesktop {
     }
 }
 '@
-$process = Start-Process -FilePath $binary -WindowStyle Normal -PassThru
+function Start-LumaPortTestDesktop {
+    # Only the test app inherits CI. Restore the caller's environment even
+    # when the desktop cannot start.
+    $previous = $env:CI
+    try {
+        $env:CI = 'true'
+        Start-Process -FilePath $binary -WindowStyle Normal -PassThru
+    } finally {
+        $env:CI = $previous
+    }
+}
+$process = Start-LumaPortTestDesktop
 $http = [Net.Http.HttpClient]::new()
 $http.Timeout = [TimeSpan]::FromSeconds(3)
 $http.DefaultRequestHeaders.Add("Accept", "application/json, text/event-stream")
@@ -78,10 +99,14 @@ try {
         if ($receiver.ProcessName -ne 'LumaPort-Receiver') { continue }
         $listening = Get-NetTCPConnection -OwningProcess $process.Id,$receiver.Id -State Listen -ErrorAction SilentlyContinue
         $mcp = $listening | Where-Object { $_.OwningProcess -eq $process.Id -and $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq $settings.port }
-        $air = $listening | Where-Object { $_.OwningProcess -eq $receiver.Id -and $_.LocalPort -eq 47100 }
+        $air = $listening | Where-Object { $_.OwningProcess -eq $receiver.Id -and $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq 47100 }
         $ipc = $listening | Where-Object { $_.OwningProcess -eq $receiver.Id -and $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq $bridge.port }
     } until (($mcp -and $air -and $ipc) -or [DateTime]::UtcNow -ge $deadline)
     if (!$mcp -or !$air -or !$ipc) { throw 'Expected desktop MCP, receiver AirPlay and loopback listeners were not found' }
+    $udp = Get-NetUDPEndpoint -OwningProcess $receiver.Id -ErrorAction SilentlyContinue
+    if (@($listening) + @($udp) | Where-Object { $_ -and $_.LocalAddress -notin '127.0.0.1','::1' }) {
+        throw 'Smoke test exposed a non-loopback listener'
+    }
     # Keep the process handle for exit-code checks even if the receiver exits first.
     $null = $receiver.Handle
     $uri = "http://127.0.0.1:$($settings.port)/mcp/$($settings.mcp_key)"
@@ -158,7 +183,7 @@ public static class LumaPortWindowTest {
         if (![LumaPortDesktop]::Close($first) -or !$process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
             throw 'First desktop could not close cleanly'
         }
-        $process = Start-Process -FilePath $binary -WindowStyle Normal -PassThru
+        $process = Start-LumaPortTestDesktop
         $deadline = [DateTime]::UtcNow.AddSeconds(15)
         do {
             Start-Sleep -Milliseconds 100

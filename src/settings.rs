@@ -7,6 +7,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Only a successful desktop connection opts a board in. An address or a
+/// provisioned key alone does not mean the user chose that board for input.
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reconnect {
+    Wifi,
+    Usb(crate::board::UsbTarget),
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Settings {
     pub mcp_key: String,
@@ -15,6 +24,10 @@ pub struct Settings {
     pub size: Size,
     pub address: String,
     pub board_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect: Option<Reconnect>,
+    #[serde(default)]
+    pub paused: bool,
     #[serde(default)]
     pub quality: crate::receiver::QualityMode,
     #[serde(default)]
@@ -84,6 +97,8 @@ impl Settings {
             size: crate::control::default_size(dir),
             address: "iphone-mcp.local:7777".into(),
             board_key: String::new(),
+            reconnect: None,
+            paused: false,
             quality: Default::default(),
             pointer: Default::default(),
         }

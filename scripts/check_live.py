@@ -1,7 +1,8 @@
 """Read-only MCP health check. Run while LumaPort is open. Python 3.9+, standard library.
 
-Only queries the local tool list, screen geometry, pause state and stream counters.
-Never requests screenshots, talks to the board, or prints the token or raw errors.
+Checks the local tool list, screen geometry, pause state and stream counters.
+With --require-board also requests read-only board status. Never captures the
+screen, sends HID input or prints credentials, endpoints or raw errors.
 """
 import argparse
 import http.client
@@ -31,7 +32,7 @@ def percentiles(data):
             for p in (50, 95)}
 
 
-def check(settings, seconds):
+def check(settings, seconds, require_board=False):
     port, key = settings["port"], settings["mcp_key"]
     require(type(port) is int and 1024 < port <= 65535 and
             re.fullmatch(r"[a-fA-F0-9]{32}", key), "Invalid LumaPort settings")
@@ -53,7 +54,8 @@ def check(settings, seconds):
         return answer["result"]
 
     def read(tool):
-        require(tool in {"screen_info", "safety_status", "stream_status"}, "Read-only check")
+        require(tool in {"screen_info", "safety_status", "stream_status"}
+                or (require_board and tool == "status"), "Read-only check")
         return json.loads(call("tools/call", dict(name=tool, arguments={}))["content"][0]["text"])
 
     try:
@@ -84,7 +86,12 @@ def check(settings, seconds):
             time.sleep(min(0.2, left))
         # Polls sample only the most recent frame. Never call these all-frame percentiles.
         unique = {(int(s["epoch"]), int(s["seq"])): s for s in samples}
-        return dict(version=info["version"], tools=len(tools), portrait=[width, height],
+        board = {}
+        if require_board:
+            data = read("status")
+            require(data.get("route") in ("usb", "ble", "none"), "Invalid board route")
+            board = dict(board_route=data["route"], calibrated=data.get("calibrated") is True)
+        return dict(**board, version=info["version"], tools=len(tools), portrait=[width, height],
                     paused=paused, connected=status["connected"], polls=len(rtt),
                     connected_polls=len(samples), distinct_frames=len(unique),
                     sessions=len({e for e, _ in unique}),
@@ -107,12 +114,19 @@ def main():
     parser.add_argument("--seconds", type=int, default=0, help="sample at ~5 Hz for 0-3600 seconds")
     parser.add_argument("--require-stream", action="store_true",
                         help="fail if a confirmed stream isn't present for the full check")
+    parser.add_argument("--require-board", action="store_true",
+                        help="require a response from the ESP32 and report its HID route")
+    parser.add_argument("--require-hid", action="store_true",
+                        help="also require an active BLE or USB HID route to the phone")
     args = parser.parse_args()
     if not 0 <= args.seconds <= 3600:
         parser.error("expected 0-3600 seconds")
     try:
-        report = check(json.loads(args.config.read_text(encoding="utf-8")), args.seconds)
+        report = check(json.loads(args.config.read_text(encoding="utf-8")), args.seconds,
+                       require_board=args.require_board or args.require_hid)
         print(json.dumps(report, indent=2, allow_nan=False))
+        if args.require_hid:
+            require(report["board_route"] != "none", "Board has no active HID route")
         if args.require_stream:
             require(report["sessions"] == 1 and report["polls"] == report["connected_polls"],
                     "No continuous confirmed stream during this check")

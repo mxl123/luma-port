@@ -19,6 +19,7 @@ impl Desktop {
                 }
                 if ui
                     .add(Button::new("断开").min_size(vec2(width, 30.)))
+                    .on_hover_text("断开控制板并停止自动重连")
                     .clicked()
                 {
                     self.disconnect();
