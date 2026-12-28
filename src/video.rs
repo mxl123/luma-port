@@ -11,7 +11,7 @@ use iphone_mcp_vision::ScreenMap;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -63,6 +63,7 @@ impl NetworkHealth {
 pub struct Video {
     tx: watch::Sender<Packet>,
     clock: Arc<Mutex<Clock>>,
+    changed: Arc<Condvar>,
 }
 #[derive(Default)]
 struct Clock {
@@ -209,7 +210,29 @@ impl Video {
         Self {
             tx: watch::channel(None).0,
             clock: Default::default(),
+            changed: Default::default(),
         }
+    }
+
+    // All visible slot changes happen under the clock lock. The blocking
+    // vision worker checks that same watch slot before releasing the lock.
+    fn replace_visible(&self, frame: Packet) {
+        self.tx.send_replace(frame);
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn wait_for_newer(&self, seq: Option<u64>, budget: Duration) {
+        let start = Instant::now();
+        // If a publisher is already in flight, just recheck the source.
+        let Ok(clock) = self.clock.try_lock() else {
+            return;
+        };
+        let _ = self
+            .changed
+            .wait_timeout_while(clock, budget.saturating_sub(start.elapsed()), |_| {
+                self.tx.borrow().as_ref().map(|f| f.seq) == seq
+            })
+            .unwrap();
     }
 
     pub fn reset(&self, confirm_each: bool) {
@@ -242,7 +265,7 @@ impl Video {
             seq: c.seq,
             ..Default::default()
         };
-        self.tx.send_replace(None);
+        self.replace_visible(None);
     }
 
     // In compatibility mode unconfirmed pixels never enter the watch channel.
@@ -303,7 +326,7 @@ impl Video {
         if c.waiting {
             c.preview = Some(frame);
         } else {
-            self.tx.send_replace(Some(frame));
+            self.replace_visible(Some(frame));
         }
         Ok(())
     }
@@ -314,7 +337,7 @@ impl Video {
             return false;
         }
         c.waiting = false;
-        self.tx.send_replace(c.preview.take());
+        self.replace_visible(c.preview.take());
         true
     }
 
@@ -427,7 +450,7 @@ impl Video {
         if c.waiting {
             c.preview = frame;
         } else {
-            self.tx.send_replace(frame);
+            self.replace_visible(frame);
         }
         window_sample
     }
@@ -683,5 +706,61 @@ impl Frame {
                 }),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vision_wait_respects_the_visible_slot_and_poll_budget() {
+        let video = Video::new();
+        video.reset(true);
+        video.publish(16, 32, vec![80; 16 * 32 * 3]);
+        let preview = video.preview().0.unwrap();
+        let start = Instant::now();
+        video.wait_for_newer(None, Duration::from_millis(5));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(video.latest().is_err());
+
+        // Approval can race the gap between the last read and the wait.
+        assert!(video.confirm(preview.epoch));
+        let start = Instant::now();
+        video.wait_for_newer(None, Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(Arc::ptr_eq(&preview, &video.latest().unwrap()));
+    }
+
+    #[test]
+    fn vision_wait_wakes_on_receiver_publish_and_disconnect() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let video = Video::new();
+        video.publish(16, 32, vec![80; 16 * 32 * 3]);
+        for disconnect in [false, true] {
+            let frame = video.latest().unwrap();
+            let (ready, started) = channel();
+            let (woke, done) = channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    ready.send(()).unwrap();
+                    video.wait_for_newer(Some(frame.seq), Duration::from_secs(2));
+                    woke.send(()).unwrap();
+                });
+                started.recv().unwrap();
+                assert_eq!(
+                    done.recv_timeout(Duration::from_millis(15)),
+                    Err(RecvTimeoutError::Timeout)
+                );
+                if disconnect {
+                    video.clear();
+                } else {
+                    video
+                        .receive(FrameInfo::from(frame.as_ref()), vec![90; 16 * 32 * 3])
+                        .unwrap();
+                }
+                done.recv_timeout(Duration::from_secs(1)).unwrap();
+            });
+        }
     }
 }

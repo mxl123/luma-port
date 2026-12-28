@@ -13,6 +13,25 @@ use iphone_mcp_vision::{synth, Frame, FrameSource};
 
 use super::*;
 
+#[test]
+fn burst_frames_must_span_the_full_arrival_window_without_contradictions() {
+    let start = SystemTime::now();
+    let at = Point::new(100., 300.);
+    let mut arrival = Arrival::default();
+    let mut sample = |ms, offset, strong| arrival.observe(Some(at),
+        Some((Point::new(at.x + offset, at.y), 0.91)), start + Duration::from_millis(ms), strong);
+    assert!(sample(0, 0., true).is_none());
+    assert!(sample(8, 0.2, true).is_none());
+    assert!(sample(16, 0., true).is_some());
+    assert!(sample(24, 0., false).is_none());
+    assert!(sample(32, 0., true).is_none());
+    assert!(sample(40, 1.8, true).is_none());
+    assert!(sample(48, 0., true).is_none());
+    assert!(sample(56, 0., true).is_none());
+    assert!(sample(64, 0., true).is_some());
+    assert!(sample(145, 0., true).is_none());
+}
+
 #[derive(Clone)]
 pub(crate) struct Rig {
     pub(crate) sim: Arc<Mutex<SimPhone>>,

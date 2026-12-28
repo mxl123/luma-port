@@ -29,14 +29,7 @@ struct Hub {
 impl Hub {
     fn new(dir: PathBuf, size: Size) -> Self {
         let video = Video::new();
-        let source = video.clone();
-        let gate = video.clone();
-        let control = Control::new(dir, move || {
-            let f = source.latest()?;
-            Ok((f.rgb.clone(), f.time, f.seq, f.epoch))
-        })
-        .with_screen(size)
-        .with_input_gate(move || gate.input_allowed());
+        let control = Control::from_video(dir, video.clone()).with_screen(size);
         Self {
             video,
             control,

@@ -1,3 +1,4 @@
+// Modified by LumaPort: verify bounded wake moves and arrival evidence.
 use super::*;
 use crate::sim::{SharedSim, SimPhone};
 
@@ -414,6 +415,45 @@ fn on_doubt_policy_skips_the_probe_only_for_confident_live_evidence() {
     }
     // The default tuning never skips.
     assert_eq!(LoopTuning::default().probe, ProbePolicy::Always);
+}
+
+#[test]
+fn hidden_pointer_can_wake_with_a_short_move_but_must_be_seen_afterwards() {
+    struct Hidden(SharedSim, usize);
+    impl CursorFeedback for Hidden {
+        fn requires_fresh(&self) -> bool { true }
+        fn idle_pointer_hidden(&self) -> bool { true }
+        fn locate(&mut self, _: Option<Point>) -> Result<Option<Point>> { Ok(None) }
+        fn locate_after_move(&mut self, _: Point, _: Point, _: std::time::SystemTime) -> Result<Option<Point>> {
+            self.1 += 1;
+            Ok(Some(self.0.pos()))
+        }
+    }
+    let mut phone = SharedSim::new(SimPhone::new(1.0, 0.02));
+    let mut motion = Motion::new(cfg_for(&phone.0.borrow(), 40));
+    motion.fast = true;
+    motion.desktop_vectors = true;
+    motion.tuning.reuse_pointer_ms = 3000;
+    let from = phone.pos();
+    let to = Point::new(from.x + 60., from.y);
+    motion.pos = Some(from);
+    motion.last_observed = Some((from, Instant::now() - Duration::from_secs(10)));
+    assert_eq!(motion.idle_wake_origin(to), Some(from));
+    assert!(motion.idle_wake_origin(from).is_none());
+    assert!(motion.idle_wake_origin(Point::new(30., 30.)).is_none());
+    motion.last_observed = Some((from, Instant::now() - Duration::from_secs(31)));
+    assert!(motion.idle_wake_origin(to).is_none());
+    motion.last_observed = Some((from, Instant::now() - Duration::from_secs(10)));
+    let mut fb = Hidden(phone.clone(), 0);
+    let report = motion.move_to_closed(&mut phone, &mut fb, to).unwrap();
+    assert_eq!(moves(&phone), 1);
+    assert_eq!(fb.1, 1);
+    assert!(report.timing.reused_pointer);
+    assert_eq!(report.observed, Some(phone.pos()));
+    assert!(report.error_pt.unwrap() <= 1.5);
+    assert!(!motion.take_dirty());
+    motion.forget();
+    assert!(motion.idle_wake_origin(to).is_none());
 }
 
 #[test]

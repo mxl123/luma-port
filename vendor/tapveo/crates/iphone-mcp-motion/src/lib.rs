@@ -1,4 +1,4 @@
-// Modified by LumaPort: local recovery, interruptible drag waits, live repeat checks and ACK-based calibration.
+// Modified by LumaPort: local recovery, calibrated report planning, interruptible drag waits, live repeat checks and ACK-based calibration.
 //! Motion: turn "put the pointer at (x, y) iPhone points" into relative HID mouse moves.
 //!
 //! iOS has no absolute pointer for HID mice and applies **pointer acceleration**: the distance
@@ -74,6 +74,8 @@ pub trait MouseIo {
 pub trait CursorFeedback {
     /// Live feedback must reject pre-move observations; offline simulations may use snapshots.
     fn requires_fresh(&self) -> bool { false }
+    /// A bound desktop source scanned for the ring without seeing any pointer.
+    fn idle_pointer_hidden(&self) -> bool { false }
     /// Whether the last stable observation was captured during this operation.
     fn observed_since(&self, _since: std::time::SystemTime) -> bool { false }
     fn locate(&mut self, hint: Option<Point>) -> Result<Option<Point>>;
@@ -460,10 +462,23 @@ impl Motion {
     /// Move from a known pointer position to a parking point without observing the arrival.
     /// Returns the position predicted by the gain model.
     pub fn park_from(&mut self, io: &mut dyn MouseIo, from: Point, to: Point) -> Result<Point> {
+        self.unobserved_from(io, from, to, false)
+    }
+
+    /// Position an explicitly opted-in estimated tap. Parking and streamed
+    /// drag segments must not inherit the tap-specific shortcuts.
+    pub fn estimate_from(&mut self, io: &mut dyn MouseIo, from: Point, to: Point) -> Result<Point> {
+        self.unobserved_from(io, from, to, true)
+    }
+
+    fn unobserved_from(&mut self, io: &mut dyn MouseIo, from: Point, to: Point, estimate: bool) -> Result<Point> {
         self.check_on_screen(to)?;
         self.last_observed = None;
         self.pos = None;
-        if let Some(plan) = self.diagonal(from, to) {
+        let short = if estimate {
+            self.fast_single_report(from, to).or_else(|| self.paired_reports(from, to))
+        } else { None };
+        if let Some(plan) = short.or_else(|| self.diagonal(from, to)) {
             if self.pace_set {
                 self.pace_set = false;
                 self.pace_now = None;
@@ -713,6 +728,20 @@ impl Motion {
         Some(p)
     }
 
+    /// If the cursor just faded, a bounded interior move can also wake it.
+    /// The old point only directs one no-button report. It cannot prove arrival.
+    fn idle_wake_origin(&self, target: Point) -> Option<Point> {
+        let (from, when) = self.last_observed?;
+        if self.tuning.reuse_pointer_ms == 0 || self.pos != Some(from)
+            || when.elapsed() > Duration::from_secs(30)
+            || !self.interior(from) || self.cfg.eps_pt >= from.dist(&target)
+            || self.human.is_some()
+        {
+            return None;
+        }
+        self.single_report(from, target).map(|_| from)
+    }
+
     /// Fast closed loop, see [`Motion::fast`]. `None` = pointer not found at the start.
     fn move_to_fast(
         &mut self,
@@ -732,7 +761,7 @@ impl Motion {
         reuse: Option<Point>,
     ) -> Result<Option<MoveReport>> {
         let started = std::time::SystemTime::now();
-        let reused = reuse.is_some();
+        let mut reused = reuse.is_some();
         // A fresh initial image alone is not a response to an HID command. The net-zero
         // wake below only restores visibility; it does not prove pointer identity either.
         let mut post_move_confirmed = false;
@@ -749,6 +778,13 @@ impl Motion {
                 seen
             }
         };
+        if initial.is_none() && fb.requires_fresh() && fb.idle_pointer_hidden() {
+            if let Some(from) = self.idle_wake_origin(target) {
+                initial = Some(from);
+                reused = true;
+                self.timing.reused_pointer = true;
+            }
+        }
         if initial.is_none() && fb.requires_fresh() {
             log::info!("cursor not seen; trying one bounded no-button wake");
             // iOS can hide an idle pointer. Wake it once before the expensive home fallback.
@@ -864,17 +900,30 @@ impl Motion {
             let mut moved: Vec<(Axis, u8, f64, f64)> = Vec::new();
             let t_send = Instant::now();
             let (mut sent_x, mut sent_y, mut stage_step) = (0i32, 0i32, 0u8);
-            let single = if rep.corrections == 0 && !probe_used {
-                self.single_report(pos, target)
+            let first = rep.corrections == 0 && !probe_used;
+            let straight = if first {
+                self.single_report(pos, target).or_else(|| self.paired_reports(pos, target))
             } else { None };
-            if let Some(plan) = single.or_else(|| self.diagonal(pos, target)) {
-                // Neither an interpolated single report nor a mixed-axis observation
+            if let Some(plan) = straight.or_else(|| self.diagonal(pos, target)) {
+                // Neither an interpolated move nor a mixed-axis observation
                 // can train one of the measured one-axis calibration points.
                 self.pace_to(io, plan.step)?;
                 (sent_x, sent_y) = plan.counts;
                 io.move_rel(sent_x, sent_y)?;
                 stage_step = plan.step;
                 expect = plan.predicted;
+                sent = true;
+            } else if let Some(legs) = first.then(|| self.split_reports(pos, target)).flatten() {
+                // Keep the two axes separate on devices with vector acceleration.
+                // Only the joint landing is observed, so neither leg trains gains.
+                for leg in legs {
+                    self.pace_to(io, leg.step)?;
+                    io.move_rel(leg.counts.0, leg.counts.1)?;
+                    sent_x += leg.counts.0;
+                    sent_y += leg.counts.1;
+                    stage_step = stage_step.max(leg.step);
+                    expect = leg.predicted;
+                }
                 sent = true;
             } else {
                 for (axis, gain) in [(Axis::X, &gx), (Axis::Y, &gy)] {

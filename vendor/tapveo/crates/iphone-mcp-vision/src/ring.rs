@@ -9,6 +9,7 @@
 //! size → centre of the bounding box.
 
 use image::RgbImage;
+use std::ops::Range;
 
 use crate::geometry::ScreenMap;
 
@@ -108,6 +109,7 @@ impl<'a> ColourFilter<'a> {
 
 /// Why a connected component was not accepted as the pointer ring.
 #[derive(Debug, Clone, serde::Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Reject {
     pub reason: &'static str,
     /// Bounding-box centre and size in points.
@@ -123,6 +125,7 @@ pub struct Reject {
 /// Diagnostics of one ring search: what was in the mask and why candidates were dropped.
 /// Only filled by [`RingColor::find_all_diag`]; the normal path does not pay for it.
 #[derive(Debug, Clone, Default, serde::Serialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct RingDiag {
     /// Pixels passing the hue/saturation/value test.
     pub mask_px: usize,
@@ -198,14 +201,21 @@ impl RingColor {
 
     fn find_impl(&self, img: &RgbImage, map: &ScreenMap, exclude_pt: &[[f64; 4]], mut diag: Option<&mut RingDiag>) -> Vec<RingHit> {
         let (w, h) = (img.width() as usize, img.height() as usize);
-        let ppp = map.px_per_pt();
+        if w == 0 || h == 0 { return Vec::new(); }
         let mut mask = vec![false; w * h];
+        // Half-open bounds of the original colour pixels. Empty rows stay w..0.
+        let mut spans = vec![w..0; h];
         let filter = ColourFilter::new(self);
         let mut mask_px = 0usize;
-        for (slot, rgb) in mask.iter_mut().zip(img.as_raw().as_chunks::<3>().0) {
-            if filter.matches(rgb) {
-                *slot = true;
-                mask_px += 1;
+        let pixels = img.as_raw().as_chunks::<3>().0;
+        for ((row, colours), span) in mask.chunks_exact_mut(w).zip(pixels.chunks_exact(w)).zip(&mut spans) {
+            for (x, (slot, rgb)) in row.iter_mut().zip(colours).enumerate() {
+                if filter.matches(rgb) {
+                    *slot = true;
+                    span.start = span.start.min(x);
+                    span.end = x + 1;
+                    mask_px += 1;
+                }
             }
         }
         if let Some(d) = diag.as_deref_mut() {
@@ -214,10 +224,24 @@ impl RingColor {
         if mask_px == 0 {
             return Vec::new();
         }
+        self.find_mask(&mask, w, &spans, map, exclude_pt, diag)
+    }
+
+    fn find_mask(&self, mask: &[bool], w: usize, spans: &[Range<usize>], map: &ScreenMap,
+        exclude_pt: &[[f64; 4]], mut diag: Option<&mut RingDiag>) -> Vec<RingHit> {
+        let h = spans.len();
+        let ppp = map.px_per_pt();
         // Label on a 1-px dilated copy (bridges JPEG gaps); measure on the original pixels.
-        let mut dil = mask.clone();
-        for y in 0..h {
-            for x in 0..w {
+        let mut dil = vec![false; mask.len()];
+        let mut seeds = vec![w..0; h];
+        for (y, span) in spans.iter().enumerate() {
+            if span.is_empty() { continue; }
+            // Include the rows above and below even when those rows had no colour.
+            for row in &mut seeds[y.saturating_sub(1)..(y + 2).min(h)] {
+                row.start = row.start.min(span.start.saturating_sub(1));
+                row.end = row.end.max((span.end + 1).min(w));
+            }
+            for x in span.clone() {
                 if mask[y * w + x] {
                     for dy in -1i64..=1 {
                         for dx in -1i64..=1 {
@@ -235,8 +259,8 @@ impl RingColor {
         let mut out = Vec::new();
         let mut snapped = Vec::new();
         let mut stack = Vec::new();
-        for sy in 0..h {
-            for sx in 0..w {
+        for (sy, row) in seeds.into_iter().enumerate() {
+            for sx in row {
                 let i = sy * w + sx;
                 if !dil[i] {
                     continue;
@@ -447,7 +471,7 @@ impl RingColor {
         // Colour-connected scenery can merge into a ring's outside while its enclosed hole
         // remains measurable. Recover only independently verified circular annuli, never a
         // prediction or a relaxed version of the component-shape thresholds.
-        for hit in if out.is_empty() { self.find_enclosed_annuli(&mask, w, h, map) } else { Vec::new() } {
+        for hit in if out.is_empty() { self.find_enclosed_annuli(mask, w, spans, map) } else { Vec::new() } {
             let (xp, yp) = map.px_to_pt(hit.x_px, hit.y_px);
             if !exclude_pt.iter().any(|r| xp >= r[0] && xp <= r[2] && yp >= r[1] && yp <= r[3])
                 && !out.iter().any(|other| (other.x_px - hit.x_px).hypot(other.y_px - hit.y_px) < 3.0 * ppp)
@@ -514,7 +538,8 @@ impl RingColor {
     /// coloured component, this boundary cannot be pulled towards attached scenery.
     /// Four-connected holes and the original (undilated) mask deliberately fail closed on
     /// open/occluded rings. Existing edge-ring handling above remains responsible for edges.
-    fn find_enclosed_annuli(&self, mask: &[bool], w: usize, h: usize, map: &ScreenMap) -> Vec<RingHit> {
+    fn find_enclosed_annuli(&self, mask: &[bool], w: usize, spans: &[Range<usize>], map: &ScreenMap) -> Vec<RingHit> {
+        let h = spans.len();
         let ppp = map.px_per_pt();
         let thick = self.thickness_pt * ppp;
         let dmin = self.outer_diameter_pt * ppp * (1.0 - self.size_tol);
@@ -522,24 +547,14 @@ impl RingColor {
         // Every pixel with a clear horizontal path to either edge is exterior.
         // Skip those spans instead of flood-filling most of a sparse frame. A
         // component reaching any skipped span is still open and must be rejected.
-        const VISITED: u8 = 1;
-        const EXTERIOR: u8 = 2;
-        let mut seen = vec![0u8; mask.len()];
-        for (row, state) in mask.chunks_exact(w).zip(seen.chunks_exact_mut(w)) {
-            if let Some(left) = row.iter().position(|&v| v) {
-                let right = row.iter().rposition(|&v| v).unwrap();
-                state[..left].fill(EXTERIOR);
-                state[right + 1..].fill(EXTERIOR);
-            } else {
-                state.fill(EXTERIOR);
-            }
-        }
+        let mut seen = vec![false; mask.len()];
         let mut stack = Vec::new();
         let mut hits = Vec::new();
         let mut fits = 0;
-        for seed in 0..mask.len() {
-            if mask[seed] || seen[seed] != 0 { continue; }
-            seen[seed] = VISITED;
+        let seeds = spans.iter().enumerate().flat_map(|(y, row)| y * w + row.start..y * w + row.end);
+        for seed in seeds {
+            if mask[seed] || seen[seed] { continue; }
+            seen[seed] = true;
             stack.push(seed);
             let mut boundary = Vec::new();
             let mut area = 0usize;
@@ -553,8 +568,8 @@ impl RingColor {
                     if nx >= w || ny >= h { continue; }
                     let j = ny * w + nx;
                     if mask[j] { rim = true; }
-                    else if seen[j] == EXTERIOR { edge = true; }
-                    else if seen[j] == 0 { seen[j] = VISITED; stack.push(j); }
+                    else if !spans[ny].contains(&nx) { edge = true; }
+                    else if !seen[j] { seen[j] = true; stack.push(j); }
                 }
                 // Bound memory even for a large background region.
                 if rim && boundary.len() <= (dmax * dmax) as usize {
@@ -1135,6 +1150,54 @@ mod contaminated_tests {
 
     fn hits(img: &RgbImage) -> Vec<RingHit> {
         RingColor::default().find_all(img, &ScreenMap::full(img, img.width() as f64, img.height() as f64), &[])
+    }
+
+    // Reference pass scans every seed, including the whole exterior of each hole.
+    fn compare_full_scan(img: &RgbImage, exclude: &[[f64; 4]]) -> Vec<RingHit> {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let map = ScreenMap::full(img, w as f64, h as f64);
+        let detector = RingColor::default();
+        let filter = ColourFilter::new(&detector);
+        let mask: Vec<_> = img.pixels().map(|p| filter.matches(&p.0)).collect();
+        let mut diag = RingDiag { mask_px: mask.iter().filter(|&&p| p).count(), ..Default::default() };
+        let full = detector.find_mask(&mask, w, &vec![0..w; h], &map, exclude, Some(&mut diag));
+        diag.accepted = full.len();
+        let (sparse, actual) = detector.find_all_diag(img, &map, exclude);
+        assert_eq!(sparse, full);
+        assert_eq!(actual, diag);
+        sparse
+    }
+
+    #[test]
+    fn sparse_rows_preserve_seed_order_edges_and_exclusions() {
+        let mut img = RgbImage::new(257, 181);
+        assert!(compare_full_scan(&img, &[]).is_empty());
+        // Identical scores expose changes to row-major component order.
+        ring(&mut img, 65., 90.);
+        ring(&mut img, 183., 90.);
+        for (x, y) in [(0, 0), (256, 180), (0, 180), (256, 0), (75, 9), (78, 12)] {
+            img.put_pixel(x, y, RED);
+        }
+        let ordered = compare_full_scan(&img, &[]);
+        assert_eq!(ordered.len(), 2);
+        assert!(ordered[0].x_px < ordered[1].x_px);
+        assert_eq!(compare_full_scan(&img, &[[60., 85., 70., 95.]]), vec![ordered[1]]);
+        ring(&mut img, 0., 55.);
+        ring(&mut img, 256., 130.);
+        compare_full_scan(&img, &[]);
+    }
+
+    #[test]
+    fn sparse_rows_preserve_enclosed_open_and_ambiguous_holes() {
+        let mut img = RgbImage::new(240, 180);
+        attached(&mut img, 60, 90);
+        assert_eq!(compare_full_scan(&img, &[]).len(), 1);
+        assert!(compare_full_scan(&img, &[[55., 85., 65., 95.]]).is_empty());
+        let mut open = img.clone();
+        for y in 72..80 { open.put_pixel(60, y, image::Rgb([0; 3])); }
+        assert!(compare_full_scan(&open, &[]).is_empty());
+        attached(&mut img, 160, 90);
+        assert!(compare_full_scan(&img, &[]).is_empty());
     }
 
     #[test]

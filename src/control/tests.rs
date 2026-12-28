@@ -324,6 +324,45 @@ fn real_ring_detector_follows_simulated_hid_and_fast_path_uses_calibrated_steps(
 }
 
 #[test]
+fn estimated_taps_refresh_from_a_settled_ring_and_recover_large_drift_visually() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    *rig.position.lock().unwrap() = (100, 200);
+    let phone = rig.clone();
+    let seq = AtomicU64::new(0);
+    let c = Control::new(f.dir(), move || {
+        let (x, y) = *phone.position.lock().unwrap();
+        Ok((ring(x, y), SystemTime::now(), seq.fetch_add(1, SeqCst), 1))
+    });
+    profile::save(
+        &f.dir(),
+        &MotionConfig {
+            calibrated: true,
+            ..Default::default()
+        },
+    )?;
+    c.set_fast(true)?;
+    rig.connect(&c, |_| {})?;
+    let tap = |x| c.call("tap", &json!({"x":x,"y":200}));
+    assert_eq!(tap(160)?["mode"], "open_loop");
+    rig.position.lock().unwrap().0 += 3;
+    std::thread::sleep(Duration::from_millis(200));
+    let refreshed = tap(210)?;
+    assert_eq!(refreshed["mode"], "open_loop");
+    assert_eq!(refreshed["timing"]["reused_pointer"], false);
+    assert_eq!(refreshed["timing"]["stages"][0]["kind"], "move");
+    assert!((rig.position.lock().unwrap().0 - 210).abs() <= 1);
+    rig.position.lock().unwrap().0 += 50;
+    std::thread::sleep(Duration::from_millis(200));
+    let recovered = tap(150)?;
+    assert_eq!(recovered["mode"], "closed_loop");
+    assert!(recovered["error_pt"].as_f64().unwrap() <= 3.);
+    assert_eq!(rig.count("home"), 0);
+    assert_eq!(rig.count("click "), 3);
+    Ok(())
+}
+
+#[test]
 fn hidden_calibrated_cursor_gets_one_visible_wake_and_no_blind_click() -> Result<()> {
     let f = Fixture::new();
     let rig = Rig::default();

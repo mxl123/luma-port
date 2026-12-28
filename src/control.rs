@@ -89,6 +89,7 @@ pub struct Control {
     dir: PathBuf,
     dimensions: Arc<RwLock<crate::Size>>,
     latest: FrameReader,
+    frame_notifications: Option<crate::Video>,
     input_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
     estimate_grant: Arc<Mutex<Option<InputSession>>>,
     verification: Arc<Mutex<Option<(InputSession, Value)>>>,
@@ -114,6 +115,7 @@ impl Control {
             dir: config_dir,
             dimensions: Arc::new(RwLock::new((430, 932))),
             latest: Arc::new(latest),
+            frame_notifications: None,
             input_allowed: Arc::new(|| true),
             estimate_grant: Arc::default(),
             verification: Arc::default(),
@@ -129,9 +131,15 @@ impl Control {
         *self.dimensions.read().unwrap()
     }
 
-    pub fn with_input_gate(mut self, gate: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.input_allowed = Arc::new(gate);
-        self
+    pub fn from_video(dir: PathBuf, video: crate::Video) -> Self {
+        let source = video.clone();
+        let mut control = Self::new(dir, move || {
+            let f = source.latest()?;
+            Ok((f.rgb.clone(), f.time, f.seq, f.epoch))
+        });
+        control.frame_notifications = Some(video.clone());
+        control.input_allowed = Arc::new(move || video.input_allowed());
+        control
     }
 
     pub fn input_epoch(&self) -> u64 {
@@ -397,7 +405,10 @@ impl Control {
                 .before_send(line)
                 .map_err(|e| LinkError::BadCommand(e.to_string()))
         });
-        let frames = Some(frames::source(guard.clone()));
+        let frames = Some(match &self.frame_notifications {
+            Some(video) => frames::live_source(guard.clone(), video.clone()),
+            None => frames::source(guard.clone()),
+        });
         let mut actions = Actions::new(config, motion, client, frames, self.dir.clone());
         actions.set_state_dir(self.dir.join("state"));
         actions.use_server_defaults();

@@ -30,6 +30,11 @@ impl Frame {
 /// Anything that can hand out "the newest frame".
 pub trait FrameSource: Send {
     fn latest(&mut self) -> Result<Frame>;
+    /// Blocking vision workers can wake early on a change. Always call
+    /// `latest` again to validate the session and read the actual frame.
+    fn wait_for_newer(&self, _seq: Option<u64>, budget: Duration) {
+        std::thread::sleep(budget);
+    }
     /// Return a frame and its exact connection generation from one acquisition.
     /// Sources without connection identity conservatively return no generation.
     fn latest_with_generation(&mut self) -> Result<(Frame, Option<u64>)> {

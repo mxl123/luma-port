@@ -29,6 +29,7 @@ use serde::Serialize;
 use crate::config::StabilityConfig;
 
 pub mod control;
+mod estimate;
 pub mod focus;
 pub mod foreground;
 pub mod gate;
@@ -56,6 +57,7 @@ const POST_CLICK_PARK_SETTLE_MS: u64 = 80;
 
 pub struct Actions {
     desktop: bool,
+    estimate: Option<estimate::Estimate>,
     route_verified_at: Option<Instant>,
     pub cfg: Config,
     pub config_dir: PathBuf,
@@ -348,8 +350,14 @@ impl Arrival {
         self.0 = Some((p, captured));
         let (last, at) = previous?;
         let gap = captured.duration_since(at).ok()?;
-        ((Duration::from_millis(12)..=Duration::from_millis(70)).contains(&gap)
-            && last.dist(&p) <= 1.0).then_some((p, true))
+        if last.dist(&p) > 1.0 { return None; }
+        if gap < Duration::from_millis(12) {
+            // Preserve the first agreeing sample across short bursts. Otherwise
+            // an 8 ms stream would never accumulate 12 ms of evidence.
+            self.0 = previous;
+            return None;
+        }
+        (gap <= Duration::from_millis(70)).then_some((p, true))
     }
 }
 
@@ -359,6 +367,7 @@ struct Diag {
     timing: LocateTiming,
     evidence: Evidence,
     ring_pair: bool,
+    hidden: bool,
 }
 
 /// How to reach a tap target through a visible anchor (see [`Actions::tap_via`]).
@@ -451,6 +460,7 @@ impl VisionFeedback<'_> {
 
 impl CursorFeedback for VisionFeedback<'_> {
     fn requires_fresh(&self) -> bool { self.fresh }
+    fn idle_pointer_hidden(&self) -> bool { self.diag.hidden }
     fn observed_since(&self, since: SystemTime) -> bool {
         self.last_stable.map_or(false, |captured| captured >= since)
     }
@@ -632,13 +642,13 @@ impl VisionFeedback<'_> {
                             if t_start.elapsed() >= timeout {
                                 bail!("pointer_lost: no visible departure from the original position; not clicking");
                             }
-                            std::thread::sleep(poll);
+                            self.src.wait_for_newer(evidence.seq, poll.min(timeout.saturating_sub(t_start.elapsed())));
                             continue;
                         }
                         if expected.is_some_and(|target| p.dist(&target) > 3.0)
                             && t_start.elapsed() < Duration::from_millis(220).min(timeout)
                         {
-                            std::thread::sleep(poll);
+                            self.src.wait_for_newer(evidence.seq, poll.min(timeout.saturating_sub(t_start.elapsed())));
                             continue;
                         }
                         self.last_stable = Some(f.captured);
@@ -659,10 +669,11 @@ impl VisionFeedback<'_> {
             // A blind locate whose fresh frames show no pointer at all: stop waiting, the caller wakes it.
             let absent_now = blind && !ever_seen && first_fresh.map_or(false, |f| t_start.elapsed().saturating_sub(f) >= absent);
             if hidden || absent_now || t_start.elapsed() >= timeout {
+                self.diag.hidden = hidden && !ever_seen && !self.requires_motion_verification;
                 self.diag.timing = LocateTiming { wait_frame_ms: iphone_mcp_motion::timing::ms(first_fresh.unwrap_or(t_start.elapsed())), stable_ms: iphone_mcp_motion::timing::ms(t_start.elapsed().saturating_sub(first_fresh.unwrap_or_default())), frames };
                 return Ok(None);
             }
-            std::thread::sleep(poll);
+            self.src.wait_for_newer(evidence.seq, poll.min(timeout.saturating_sub(t_start.elapsed())));
         }
     }
 }
@@ -683,7 +694,7 @@ impl Actions {
             motion.adapt_online = motion.fast;
         }
         let state_dir = config::state_dir_for(&config_dir);
-        Self { desktop: false, route_verified_at: None, cfg, config_dir, client, motion, frames, last_shot: None, last_shot_generation: None, gate: None, permit: None, state_dir, gate_pointer_err: None, fg: Default::default(), focus_policy: None, focus_detector: Box::new(focus::NoFocusDetector) }
+        Self { desktop: false, estimate: None, route_verified_at: None, cfg, config_dir, client, motion, frames, last_shot: None, last_shot_generation: None, gate: None, permit: None, state_dir, gate_pointer_err: None, fg: Default::default(), focus_policy: None, focus_detector: Box::new(focus::NoFocusDetector) }
     }
 
     /// Load `config.toml` + `motion.toml` from the config dir, open link lazily and frames now.
@@ -1049,6 +1060,7 @@ impl Actions {
     /// report-duration sleep and discard pointer/pace estimates on mode changes.
     pub fn configure_desktop_pointer(&mut self, open_loop: bool) {
         self.motion.forget();
+        self.estimate = None;
         self.desktop = true;
         self.motion.desktop_vectors = true;
         self.route_verified_at = None;
@@ -1219,8 +1231,11 @@ impl Actions {
         let t_route = Instant::now();
         self.require_route()?;
         let route_ms = iphone_mcp_motion::timing::ms(t_route.elapsed());
-        let closed = self.closed_loop_enabled();
         let t_prepare = Instant::now();
+        let estimate = if self.desktop && self.motion.cfg.calibrated && !self.closed_loop_enabled() {
+            Some(self.estimate_start()?)
+        } else { None };
+        let closed = self.closed_loop_enabled() || matches!(estimate, Some(estimate::Start::Visual));
         if closed {
             self.wake_frames();
             if !self.desktop { self.auto_calibrate(); } // LumaPort calibration runs explicitly.
@@ -1270,29 +1285,33 @@ impl Actions {
             }
             Ok(rep)
         } else {
-            let mut rep = if self.desktop && self.motion.cfg.calibrated {
-                // Reuse Tapveo's dynamic, gain-calibrated axis moves for the fast mode.
-                // No waiting for a post-movement frame. When cold, prefer a unique,
-                // recently seen ring to a slow trip to the upper-left corner.
-                let seen = || -> Option<Point> {
-                    let ring = self.cfg.vision.detector.ring.as_ref()?;
-                    let frame = self.frames.as_deref_mut()?.latest().ok()?;
-                    if frame.age() > Duration::from_millis(450) { return None; }
-                    let s = self.motion.cfg.screen;
-                    let map = ScreenMap::detect(&frame.image, s.w, s.h);
-                    let hits = ring.find_all(&frame.image, &map, &[]);
-                    let [hit] = hits.as_slice() else { return None };
-                    if hit.requires_motion_verification || map.landscape() { return None; }
-                    let (x, y) = map.px_to_pt(hit.x_px, hit.y_px);
-                    Some(Point::new(x, y))
+            let mut rep = if let Some(start) = estimate {
+                use estimate::{Estimate, Start};
+                use iphone_mcp_motion::{MoveTiming, Stage, timing::ms};
+                let mut timing = MoveTiming::new();
+                let t_move = Instant::now();
+                let (from, moves) = match start {
+                    Start::Remembered(p, n) => { timing.reused_pointer = true; (p, n) }
+                    Start::Seen(p) => (p, 0),
+                    Start::Home => {
+                        let home = self.motion.home(&mut io)?;
+                        let mut stage = Stage::new("home");
+                        stage.send_ms = ms(t_move.elapsed());
+                        timing.push(stage);
+                        (home, 0)
+                    }
+                    Start::Visual => unreachable!("handled by the visual loop"),
                 };
-                let from = match self.motion.position().or_else(seen) {
-                    Some(p) => p,
-                    None => self.motion.home(&mut io)?,
-                };
-                let predicted = self.motion.park_from(&mut io, from, target)?;
+                let t_send = Instant::now();
+                let predicted = self.motion.estimate_from(&mut io, from, target)?;
+                self.estimate = Some(Estimate { from, to: predicted, ack: SystemTime::now(),
+                    moves: moves.saturating_add(u8::from(predicted != from)) });
+                let mut stage = Stage::new("move");
+                stage.send_ms = ms(t_send.elapsed());
+                timing.push(stage);
+                timing.finish(t_move.elapsed());
                 MoveReport { target, predicted, mode: "open_loop", observed: None, error_pt: None,
-                    requires_motion_verification: false, corrections: 0, timing: iphone_mcp_motion::MoveTiming::new() }
+                    requires_motion_verification: false, corrections: 0, timing }
             } else {
                 self.motion.move_to(&mut io, target)?
             };

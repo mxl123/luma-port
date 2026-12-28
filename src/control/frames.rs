@@ -217,10 +217,14 @@ impl Guard {
     }
 }
 
-struct SharedFrames(Arc<Guard>);
+struct SharedFrames(Arc<Guard>, Option<crate::Video>);
 
 pub(super) fn source(guard: Arc<Guard>) -> Box<dyn FrameSource> {
-    Box::new(SharedFrames(guard))
+    Box::new(SharedFrames(guard, None))
+}
+
+pub(super) fn live_source(guard: Arc<Guard>, video: crate::Video) -> Box<dyn FrameSource> {
+    Box::new(SharedFrames(guard, Some(video)))
 }
 
 impl FrameSource for SharedFrames {
@@ -230,6 +234,14 @@ impl FrameSource for SharedFrames {
 
     fn latest_with_generation(&mut self) -> Result<(Frame, Option<u64>)> {
         self.0.read()
+    }
+
+    fn wait_for_newer(&self, seq: Option<u64>, budget: Duration) {
+        if let Some(video) = &self.1 {
+            video.wait_for_newer(seq, budget);
+        } else {
+            std::thread::sleep(budget);
+        }
     }
 
     fn session_bound(&self) -> bool {
