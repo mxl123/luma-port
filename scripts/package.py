@@ -164,7 +164,7 @@ def main():
             mac_bundle(args.target, root, args.rcodesign, args.arch)
         shutil.copyfile(args.notices, root / "THIRD_PARTY.txt")
         for doc in (
-            "README.md", "README.en.md", "LICENSE", "THIRD_PARTY.md", "Cargo.toml", "Cargo.lock",
+            "README.md", "README.zh-CN.md", "LICENSE", "THIRD_PARTY.md", "Cargo.toml", "Cargo.lock",
             "scripts/check_live.py", "scripts/notices.py", "scripts/fetch_firmware.py",
             "scripts/subset_font.py",
             "firmware/LICENSE.tapveo-v0.4.1", "vendor/tapveo/LICENSE", "vendor/tapveo/NOTICE.md",
