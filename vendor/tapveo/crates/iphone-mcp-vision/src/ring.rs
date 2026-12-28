@@ -1,4 +1,4 @@
-// Modified by LumaPort: prefilter colours, skip exterior pixels and identify complete rings.
+// Modified by LumaPort: prefilter colours, split merged rings and verify their motion.
 //! Colour-ring pointer detection.
 //!
 //! With iOS *Settings > Accessibility > Pointer Control > Color* (a coloured border) and a larger
@@ -224,12 +224,84 @@ impl RingColor {
         if mask_px == 0 {
             return Vec::new();
         }
-        self.find_mask(&mask, w, &spans, map, exclude_pt, diag)
+        self.find_mask(&mask, &spans, map, exclude_pt, diag, Some(img))
     }
 
-    fn find_mask(&self, mask: &[bool], w: usize, spans: &[Range<usize>], map: &ScreenMap,
-        exclude_pt: &[[f64; 4]], mut diag: Option<&mut RingDiag>) -> Vec<RingHit> {
+    // On a button the rim, the translucent disc and the background can all
+    // pass the same hue filter. Look for a coherent stroke *within* the mask.
+    // Retain the original hue, size, shape and exclusion checks. A result here
+    // is never sufficient to click, calibrate or confirm early arrival.
+    fn split_component(&self, img: &RgbImage, pts: &[(usize, usize)], bounds: [usize; 4],
+        map: &ScreenMap, exclude_pt: &[[f64; 4]], recovered: &mut Vec<RingHit>) {
+        let ppp = map.px_per_pt();
+        let dmin = self.outer_diameter_pt * (1. - self.size_tol) * ppp;
+        let min_pixels = (dmin * self.thickness_pt * ppp).max(20.) as usize;
+        let [x0, y0, width, height] = bounds;
+        if (width.min(height) as f64) < dmin || pts.len() < 2 * min_pixels { return; }
+        // Bin just this rejected component. Unrelated icons and gradients
+        // elsewhere on the screen must not consume the colour search budget.
+        let rgb = |x: usize, y: usize| &img.get_pixel(x as u32, y as u32).0;
+        let mut bins = vec![[0u32; 4]; 4096];
+        for &(x, y) in pts {
+            let [r, g, b] = rgb(x, y).map(u32::from);
+            let bucket = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+            let v = &mut bins[bucket as usize];
+            v[0] += 1;
+            v[1] += r;
+            v[2] += g;
+            v[3] += b;
+        }
+        let max_pixels = (std::f64::consts::PI * (self.outer_diameter_pt * (1. + self.size_tol) * ppp).powi(2)) as usize;
+        bins.retain(|v| (min_pixels..=max_pixels).contains(&(v[0] as usize)));
+        // Skip busy textures rather than silently selecting one of many colours.
+        if bins.is_empty() || bins.len() > 16 { return; }
+        let pad = (3. * self.thickness_pt * ppp).ceil() as usize + 5;
+        let (w, h) = (width + 2 * pad, height + 2 * pad);
+        let local = ScreenMap {
+            content: crate::PxRect { x: 0, y: 0, w: w as u32, h: h as u32 },
+            screen_w_pt: w as f64 / ppp, screen_h_pt: h as f64 / ppp,
+        };
+        let index = |x, y| (y - y0 + pad) * w + (x - x0) + pad;
+        let mut layer = vec![false; w * h];
+        for [n, r, g, b] in bins {
+            let colour = [r, g, b].map(|c| (c / n) as u8);
+            let mut rows = vec![w..0; h];
+            let mut removed = 0;
+            for &(x, y) in pts {
+                let i = index(x, y);
+                layer[i] = colour_distance(rgb(x, y), &colour) <= 16;
+                if layer[i] {
+                    let x = i % w;
+                    let row = &mut rows[i / w];
+                    row.start = row.start.min(x);
+                    row.end = row.end.max(x + 1);
+                } else { removed += 1; }
+            }
+            if removed < min_pixels { continue; }
+            // Suppress isolated codec specks before the normal gap bridging.
+            let specks: Vec<_> = pts.iter().map(|&(x, y)| index(x, y)).filter(|&i| layer[i]
+                && [i - w, i + w, i - 1, i + 1].iter().filter(|&&j| layer[j]).count() < 2).collect();
+            for i in specks { layer[i] = false; }
+            // No source image on this pass: colour splitting never recurses.
+            for mut hit in self.find_mask(&layer, &rows, &local, &[], None, None) {
+                if !hit.ordinary && !hit.requires_motion_verification { continue; }
+                hit.x_px += x0 as f64 - pad as f64;
+                hit.y_px += y0 as f64 - pad as f64;
+                let (x, y) = map.px_to_pt(hit.x_px, hit.y_px);
+                if exclude_pt.iter().any(|r| x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3])
+                    || recovered.iter().any(|h| (h.x_px - hit.x_px).hypot(h.y_px - hit.y_px) <= 2. * ppp) { continue; }
+                hit.ordinary = false;
+                hit.requires_motion_verification = true;
+                hit.score = hit.score.min(0.75);
+                recovered.push(hit);
+            }
+        }
+    }
+
+    fn find_mask(&self, mask: &[bool], spans: &[Range<usize>], map: &ScreenMap,
+        exclude_pt: &[[f64; 4]], mut diag: Option<&mut RingDiag>, source: Option<&RgbImage>) -> Vec<RingHit> {
         let h = spans.len();
+        let w = mask.len() / h;
         let ppp = map.px_per_pt();
         // Label on a 1-px dilated copy (bridges JPEG gaps); measure on the original pixels.
         let mut dil = vec![false; mask.len()];
@@ -258,6 +330,7 @@ impl RingColor {
         let (dmin, dmax) = (d_px * (1.0 - self.size_tol), d_px * (1.0 + self.size_tol));
         let mut out = Vec::new();
         let mut snapped = Vec::new();
+        let mut recovered = Vec::new();
         let mut stack = Vec::new();
         for (sy, row) in seeds.into_iter().enumerate() {
             for sx in row {
@@ -300,6 +373,10 @@ impl RingColor {
                 let (y0, y1) = (pts.iter().map(|p| p.1).min().unwrap() as f64, pts.iter().map(|p| p.1).max().unwrap() as f64);
                 let (bw, bh) = (x1 - x0 + 1.0, y1 - y0 + 1.0);
                 let mut rej = |reason: &'static str, note: String| {
+                    if let Some(img) = source.filter(|_| reason != "excluded") {
+                        let bounds = [x0 as usize, y0 as usize, bw as usize, bh as usize];
+                        self.split_component(img, &pts, bounds, map, exclude_pt, &mut recovered);
+                    }
                     if let Some(d) = diag.as_deref_mut() {
                         let (cxp, cyp) = map.px_to_pt((x0 + x1 + 1.0) / 2.0, (y0 + y1 + 1.0) / 2.0);
                         d.reject(Reject { reason, x_pt: cxp, y_pt: cyp, w_pt: bw / ppp, h_pt: bh / ppp, n_px: pts.len(), note });
@@ -479,6 +556,14 @@ impl RingColor {
                 out.push(hit);
             }
         }
+        // A competing logo must not become a unique, trusted detection.
+        if !recovered.is_empty() {
+            if recovered.len() != 1 || out.iter().any(|h|
+                (h.x_px - recovered[0].x_px).hypot(h.y_px - recovered[0].y_px) > 2. * ppp) {
+                return Vec::new();
+            }
+            return recovered;
+        }
         if out.is_empty() && !snapped.is_empty() {
             out.extend(snapped);
         }
@@ -515,7 +600,22 @@ impl RingColor {
                 if (x - other.x_px).hypot(y - other.y_px) <= other.outer_radius_px + 1.5 { continue; }
                 if coloured(old, x, y) {
                     support += 1;
-                    changed += usize::from(!coloured(new, x, y));
+                    if !coloured(new, x, y) {
+                        changed += 1;
+                    } else if h.requires_motion_verification || other.requires_motion_verification {
+                        // On a similarly coloured control the HSV bit stays set.
+                        // Require the old tone to leave AND to reappear at the
+                        // same angle on the measured destination ring.
+                        let next_radius = other.outer_radius_px - self.thickness_pt * ppp * 0.5;
+                        let nx = other.x_px + next_radius * angle.cos();
+                        let ny = other.y_px + next_radius * angle.sin();
+                        let rim = &old.get_pixel(x as u32, y as u32).0;
+                        let delta = colour_distance(rim, &new.get_pixel(x as u32, y as u32).0);
+                        if delta >= 18 && coloured(new, nx, ny)
+                            && colour_distance(rim, &new.get_pixel(nx as u32, ny as u32).0) <= 20 {
+                            changed += 1;
+                        }
+                    }
                 }
             }
             support >= 8 && changed * 5 >= support * 4
@@ -646,6 +746,10 @@ impl RingColor {
         // fallback annuli; callers must obtain a fresh, unambiguous observation instead.
         if hits.len() > 1 { Vec::new() } else { hits }
     }
+}
+
+fn colour_distance(a: &[u8; 3], b: &[u8; 3]) -> u8 {
+    a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]))
 }
 
 /// True when the component's bounding box (inclusive pixel bounds) reaches the content edge.
@@ -1152,6 +1256,71 @@ mod contaminated_tests {
         RingColor::default().find_all(img, &ScreenMap::full(img, img.width() as f64, img.height() as f64), &[])
     }
 
+    // A 29 pt iOS pointer, including the translucent centre, on a saturated
+    // button. The entire button passes the same hue test, even inside the rim.
+    fn button(cx: f64, jpeg: bool) -> RgbImage {
+        let img = RgbImage::from_fn(480, 360, |x, y| {
+            let r = (x as f64 + 0.5 - cx * 2.).hypot(y as f64 + 0.5 - 180.);
+            let bg = if (70..=410).contains(&x) && (140..220).contains(&y)
+                && !(y > 166 && y < 194 && x % 32 < 4) {
+                [255, 0, 60]
+            } else { [250; 3] };
+            image::Rgb(if r < 19. { bg.map(|v| v / 2 + 48) }
+                else if r <= 29. { [244, 28, 48] } else { bg })
+        });
+        if !jpeg { return img; }
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 80).encode_image(&img).unwrap();
+        image::load_from_memory(&bytes).unwrap().into_rgb8()
+    }
+
+    #[test]
+    fn isolated_logo_must_not_hide_a_pointer_on_a_red_button() {
+        let mut img = button(110., false);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            if (19.0..=29.0).contains(&(x as f64 - 70.).hypot(y as f64 - 70.)) {
+                *p = RED;
+            }
+        }
+        let map = ScreenMap::full(&img, 240., 180.);
+        let detector = crate::CursorDetector {
+            ring: Some(RingColor { outer_diameter_pt: 29., thickness_pt: 5., ..Default::default() }),
+            ..Default::default()
+        };
+        let (hit, complete, _) = detector.detect_live(&img, &map, Some((110., 90.)));
+        assert!(!complete && hit.is_none_or(|h| h.requires_motion_verification), "{hit:?}");
+    }
+
+    #[test]
+    fn simultaneous_tone_changes_are_not_displacement() {
+        let a = button(110., false);
+        let mut b = button(121., false);
+        for p in b.pixels_mut() {
+            if p.0 == [244, 28, 48] { p.0 = [165, 10, 10]; }
+        }
+        let map = ScreenMap::full(&a, 240., 180.);
+        let detector = RingColor { outer_diameter_pt: 29., thickness_pt: 5., ..Default::default() };
+        assert_eq!(detector.find_all(&b, &map, &[]).len(), 1);
+        assert!(!detector.verifies_displacement(&a, &b, &map, (110., 90.), (121., 90.)));
+    }
+
+    #[test]
+    fn red_on_red_needs_a_measured_centre_and_a_real_displacement() {
+        let detector = RingColor { outer_diameter_pt: 29., thickness_pt: 5., ..Default::default() };
+        for jpeg in [false, true] {
+            let a = button(110., jpeg);
+            let b = button(121., jpeg);
+            let map = ScreenMap::full(&a, 240., 180.);
+            let (hits, d) = detector.find_all_diag(&a, &map, &[]);
+            let [hit] = hits.as_slice() else { panic!("jpeg={jpeg} {hits:?} {d:?}"); };
+            assert!((hit.x_px - 220.).hypot(hit.y_px - 180.) < 2., "{hit:?}");
+            assert!(hit.requires_motion_verification && !hit.ordinary);
+            assert!(detector.find_all(&a, &map, &[[105., 85., 115., 95.]]).is_empty());
+            assert!(!detector.verifies_displacement(&a, &a, &map, (110., 90.), (121., 90.)));
+            assert!(detector.verifies_displacement(&a, &b, &map, (110., 90.), (121., 90.)), "jpeg={jpeg}");
+        }
+    }
+
     // Reference pass scans every seed, including the whole exterior of each hole.
     fn compare_full_scan(img: &RgbImage, exclude: &[[f64; 4]]) -> Vec<RingHit> {
         let (w, h) = (img.width() as usize, img.height() as usize);
@@ -1160,7 +1329,7 @@ mod contaminated_tests {
         let filter = ColourFilter::new(&detector);
         let mask: Vec<_> = img.pixels().map(|p| filter.matches(&p.0)).collect();
         let mut diag = RingDiag { mask_px: mask.iter().filter(|&&p| p).count(), ..Default::default() };
-        let full = detector.find_mask(&mask, w, &vec![0..w; h], &map, exclude, Some(&mut diag));
+        let full = detector.find_mask(&mask, &vec![0..w; h], &map, exclude, Some(&mut diag), Some(img));
         diag.accepted = full.len();
         let (sparse, actual) = detector.find_all_diag(img, &map, exclude);
         assert_eq!(sparse, full);

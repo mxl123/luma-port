@@ -1342,6 +1342,61 @@ fn weak_motion_proof_rejects_reconnection_disconnect_sequence_regression_and_sta
     }
 }
 
+/// A 30 pt pointer over a 120 x 40 pt red button. Even the tinted button
+/// passes the red HSV mask, so colour membership alone cannot prove motion.
+struct RedButtonFrames { seq: u64, rig: Option<Rig> }
+
+impl FrameSource for RedButtonFrames {
+    fn latest(&mut self) -> anyhow::Result<Frame> {
+        use iphone_mcp_vision::image::{Rgb, RgbImage};
+        let mut image = RgbImage::from_pixel(430, 932, Rgb([245; 3]));
+        let p = self.rig.as_ref().map_or(Point::new(215., 466.), Rig::pos);
+        for y in 446..486 {
+            for x in 155..275 {
+                let text = (460..472).contains(&y) && matches!(x, 198..=199 | 218..=219 | 234..=235);
+                let bg = if text { [255; 3] } else { [255, 0, 60] };
+                let r = (x as f64 + 0.5 - p.x).hypot(y as f64 + 0.5 - p.y);
+                let rgb = if r < 10. { bg.map(|c| c / 2 + 48) }
+                    else if r <= 15. { [245, 28, 48] } else { bg };
+                image.put_pixel(x, y, Rgb(rgb));
+            }
+        }
+        self.seq += 1;
+        Ok(Frame { image: image.into(), captured: SystemTime::now(), seq: self.seq })
+    }
+    fn latest_with_generation(&mut self) -> anyhow::Result<(Frame, Option<u64>)> {
+        Ok((self.latest()?, Some(1)))
+    }
+    fn session_bound(&self) -> bool { true }
+    fn describe(&self) -> String { "red-button".into() }
+}
+
+#[test]
+fn red_button_requires_a_moving_pointer_before_tap() {
+    for moving in [false, true] {
+        let (mut a, rig) = contaminated_actions(false, false);
+        a.cfg.vision.detector.ring = Some(iphone_mcp_vision::RingColor {
+            outer_diameter_pt: 36., size_tol: 0.5, ..Default::default()
+        });
+        a.frames = Some(Box::new(RedButtonFrames { seq: 0, rig: moving.then(|| rig.clone()) }));
+        let result = a.tap(215., 466.);
+        let sent = rig.sent();
+        let presses = sent.iter().filter(|l| l.starts_with("click ") || l.starts_with("press ")).count();
+        if moving {
+            let report = result.unwrap_or_else(|e| panic!("{e:#}; {sent:?}"));
+            assert!(report.motion.requires_motion_verification);
+            assert_eq!(presses, 1);
+            let moves = sent.iter().take_while(|l| !l.starts_with("click "))
+                .filter(|l| l.starts_with("move ")).count();
+            assert!(moves >= 2, "expected a round trip before pressing: {sent:?}");
+            assert!(rig.pos().dist(&Point::new(215., 466.)) <= 1.);
+        } else {
+            assert!(result.is_err(), "a static logo must not pass verification");
+            assert_eq!(presses, 0);
+        }
+    }
+}
+
 struct StrongStaticLogoFrames { seq: u64, rig: Option<Rig> }
 impl FrameSource for StrongStaticLogoFrames {
     fn latest(&mut self) -> anyhow::Result<Frame> {

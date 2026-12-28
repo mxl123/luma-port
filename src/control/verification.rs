@@ -135,8 +135,11 @@ impl Session {
         {
             Some(at) => Seen { frame, at },
             None => {
-                // Wake a hidden cursor once. This never counts as proof.
+                // Keep the two wake reports at least one display refresh
+                // apart. An idle mirror can otherwise coalesce them and
+                // send no frame. The wake itself never counts as proof.
                 self.actions.raw("move 5 0")?;
+                std::thread::sleep(Duration::from_millis(36));
                 self.actions.raw("move -5 0")?;
                 match observer.settled(frame.seq, SystemTime::now(), None)? {
                     Ok(seen) => seen,

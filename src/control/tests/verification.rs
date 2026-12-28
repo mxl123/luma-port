@@ -53,6 +53,41 @@ fn setup(f: &Fixture, gain: f64) -> Result<(Control, Rig, Arc<AtomicU64>)> {
 }
 
 #[test]
+fn idle_mirror_needs_a_visible_wake_before_the_two_axis_check() -> Result<()> {
+    let f = Fixture::new();
+    let (_, rig, _) = setup(&f, 1.)?;
+    let phone = rig.clone();
+    let idle_at = SystemTime::now() - Duration::from_secs(2);
+    let seq = AtomicU64::new(2);
+    let awake = Arc::new(AtomicBool::new(false));
+    let live = awake.clone();
+    let c = Control::new(f.dir(), move || {
+        let (x, y) = *phone.position.lock().unwrap();
+        if !live.load(SeqCst) {
+            return Ok((ring(x, y), idle_at, 1, 1));
+        }
+        Ok((ring(x, y), SystemTime::now(), seq.fetch_add(1, SeqCst), 1))
+    });
+    // Model an idle mirror that coalesces opposing reports within a refresh.
+    let start = Mutex::new(None);
+    rig.connect(&c, move |line| {
+        if line.starts_with("move ") {
+            let mut first = start.lock().unwrap();
+            let elapsed = first.get_or_insert_with(Instant::now).elapsed();
+            if elapsed >= Duration::from_millis(16) {
+                awake.store(true, SeqCst);
+            }
+        }
+    })?;
+    let result = c.call("verify_pointer", &json!({}))?;
+    assert_eq!(result["outcome"], "verified", "{result}");
+    assert_eq!(*rig.position.lock().unwrap(), (191, 400));
+    assert_eq!(rig.count("move "), 6);
+    assert_eq!(rig.count("click "), 0);
+    Ok(())
+}
+
+#[test]
 fn proof_needs_both_axes_and_expires_on_phone_change() -> Result<()> {
     let f = Fixture::new();
     let (c, rig, generation) = setup(&f, 1.)?;
