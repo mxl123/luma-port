@@ -305,13 +305,25 @@ fn decode_benchmark() {
 // Non-16-aligned dimensions also exercise coded padding and display cropping.
 #[test]
 fn moving_red_cursor_leaves_no_trails_across_predictive_frames() {
+    check_moving_cursor(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn buffered_windows_keyframe_recovers_without_losing_predictive_frames() {
+    check_moving_cursor(true);
+}
+
+fn check_moving_cursor(simulate_buffering: bool) {
     use openh264::encoder::{EncoderConfig, RateControlMode};
     let config = EncoderConfig::new()
+        .num_threads(1)
         .skip_frames(false)
         .rate_control_mode(RateControlMode::Off);
     let mut encoder =
         Encoder::with_api_config(openh264::OpenH264API::from_source(), config).unwrap();
-    let mut decoder = None;
+    let (out, _events, images) = output();
+    let mut stream = Stream::new((*out).clone());
     let (w, h) = (322, 542);
 
     for i in 0..45 {
@@ -328,21 +340,40 @@ fn moving_red_cursor_leaves_no_trails_across_predictive_frames() {
             pixels[b..b + 12].fill(240);
         }
         let yuv = YUVBuffer::from_vec(pixels, w, h);
-        let bytes = encoder.encode(&yuv).unwrap().to_vec();
-        let first = bytes
-            .windows(5)
-            .position(|s| s[..4] == [0, 0, 0, 1] && matches!(s[4] & 31, 1 | 5))
-            .unwrap();
-        assert_eq!(bytes[first + 4] & 31, if i == 0 { 5 } else { 1 });
+        let (cfg, data) = test_stream::avcc_picture(&encoder.encode(&yuv).unwrap());
+        let mut nals = data.as_slice();
+        let first = loop {
+            let (nal, rest) = take_nal(nals, 4).unwrap();
+            if matches!(nal[0] & 31, 1..=5) {
+                break nal[0] & 31;
+            }
+            nals = rest;
+        };
+        assert_eq!(first, if i == 0 { 5 } else { 1 });
         if i == 0 {
-            decoder = Some(VideoDecoder::start(&bytes[..first]).unwrap());
+            stream.packet(PacketKind::AvcC, &cfg).unwrap();
+            #[cfg(windows)]
+            if simulate_buffering {
+                stream.decoder = Some(VideoDecoder::BufferingNative);
+                // A dependent frame cannot seed the fallback decoder.
+                stream
+                    .packet(PacketKind::Payload, &[0, 0, 0, 1, 0x41])
+                    .unwrap();
+                assert!(matches!(
+                    stream.decoder,
+                    Some(VideoDecoder::BufferingNative)
+                ));
+                assert!(images.try_recv().is_err());
+            }
         }
-        let (fw, fh, rgb) = decoder
-            .as_mut()
-            .unwrap()
-            .picture(&bytes[first..])
-            .unwrap()
-            .expect("delayed frame");
+        stream.packet(PacketKind::Payload, &data).unwrap();
+        let (fw, fh, rgb) = images.try_recv().unwrap_or_else(|_| {
+            let software = matches!(stream.decoder, Some(VideoDecoder::Software(_)));
+            panic!("delayed frame {i}, NAL type {first}, software={software}");
+        });
+        if simulate_buffering {
+            assert!(matches!(stream.decoder, Some(VideoDecoder::Software(_))));
+        }
         assert_eq!((fw as usize, fh as usize), (w, h));
         let red = |c: &[u8]| c[0] > 205 && c[1] < 60 && c[2] < 60;
         assert!(

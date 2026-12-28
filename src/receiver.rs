@@ -208,6 +208,8 @@ enum VideoDecoder {
     Software(Decoder),
     #[cfg(test)]
     BrokenNative,
+    #[cfg(all(test, windows))]
+    BufferingNative,
 }
 
 type Picture = (u32, u32, Vec<u8>);
@@ -238,6 +240,8 @@ impl VideoDecoder {
         match self {
             #[cfg(test)]
             Self::BrokenNative => anyhow::bail!("native decoder failed"),
+            #[cfg(all(test, windows))]
+            Self::BufferingNative => Ok(None),
             #[cfg(windows)]
             Self::Windows(decoder) => Ok(decoder.decode(data)?),
             #[cfg(target_os = "macos")]
@@ -508,6 +512,13 @@ impl Stream {
             self.await_idr = false;
         }
         match decoder.picture(&self.annex_b) {
+            // Media Foundation may accept an IDR but request more input
+            // without producing a picture. An IDR can restart the software
+            // decoder immediately. Never replay a dependent frame on its own.
+            #[cfg(windows)]
+            Ok(None) if !matches!(decoder, VideoDecoder::Software(_)) && has_idr(&self.annex_b) => {
+                self.switch_decoder(anyhow::anyhow!("buffered H.264 keyframe"))
+            }
             Err(error) if !matches!(decoder, VideoDecoder::Software(_)) => {
                 self.switch_decoder(error)
             }

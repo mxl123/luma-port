@@ -41,6 +41,7 @@ pub(crate) fn moving_screen(
 ) -> impl FnMut(usize) {
     use openh264::encoder::{EncoderConfig, RateControlMode};
     let config = EncoderConfig::new()
+        .num_threads(1)
         .skip_frames(false)
         .rate_control_mode(RateControlMode::Off);
     let mut encoder =
