@@ -6,6 +6,7 @@ use iphone_mcp_motion::{MotionConfig, Screen};
 use std::{fs, time::SystemTime};
 
 mod swipe;
+mod verification;
 
 #[derive(Default, Clone)]
 struct Rig {

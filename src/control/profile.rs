@@ -114,16 +114,37 @@ pub fn save(dir: &Path, motion: &MotionConfig) -> Result<()> {
         motion.screen.h.round() as u32,
     );
     ensure!(valid_size(w, h), "请设置有效的竖屏坐标尺寸（100–4096）");
+    ensure!(
+        usable(
+            motion,
+            Screen {
+                w: w as f64,
+                h: h as f64
+            }
+        ),
+        "无法保存无效的指针标定"
+    );
     let body = format!("# lumaport motion profile ({w}x{h})\n{}", motion.to_toml()?);
     // Load prefers this per-resolution file. Commit it before the legacy mirror.
-    crate::settings::atomic_write(
-        &profiles_dir(dir),
-        &format!("{w}x{h}.toml"),
-        body.as_bytes(),
-    )
-    .context("无法保存分辨率标定档案")?;
-    crate::settings::atomic_write(dir, "motion.toml", body.as_bytes())
-        .context("无法保存当前指针标定")?;
+    let profiles = profiles_dir(dir);
+    let filename = format!("{w}x{h}.toml");
+    let path = profiles.join(&filename);
+    let previous = match fs::read(&path) {
+        Ok(old) => Some(old),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("无法读取该分辨率的标定数据"),
+    };
+    crate::settings::atomic_write(&profiles, &filename, body.as_bytes())
+        .context("无法保存分辨率标定档案")?;
+    if let Err(e) = crate::settings::atomic_write(dir, "motion.toml", body.as_bytes()) {
+        // The controller serializes writers. Never leave a rejected candidate
+        // as the preferred profile when the mirror could not be written.
+        match previous {
+            Some(data) => crate::settings::atomic_write(&profiles, &filename, &data)?,
+            None => fs::remove_file(path)?,
+        }
+        return Err(e).context("无法保存当前指针标定");
+    }
     Ok(())
 }
 

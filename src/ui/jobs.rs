@@ -9,6 +9,7 @@ pub(super) enum Task {
     Disconnect,
     AutoCalibrate,
     Calibrate,
+    VerifyPointer,
     Scroll,
     AutoSize,
     Size,
@@ -33,6 +34,7 @@ impl Task {
             Self::Disconnect => "正在释放连接",
             Self::AutoCalibrate => "正在自动校准指针",
             Self::Calibrate => "正在校准指针",
+            Self::VerifyPointer => "正在验证指针",
             Self::Scroll => "正在滚动",
             Self::AutoSize => "正在自动适配设备",
             Self::Size => "正在切换分辨率",
@@ -216,6 +218,7 @@ impl Desktop {
         let label = match name {
             "check_route" => Task::CheckRoute,
             "calibrate" => Task::Calibrate,
+            "verify_pointer" => Task::VerifyPointer,
             "status" => Task::Status,
             "key" => Task::Key,
             "scroll" => Task::Scroll,
@@ -233,13 +236,16 @@ impl Desktop {
             let start = Instant::now();
             let res = hub.control.call_at(name, &args, epoch);
             if label != Task::CheckRoute {
-                hub.record(true, name, start.elapsed(), res.is_ok());
+                let ok = res
+                    .as_ref()
+                    .is_ok_and(|v| label != Task::VerifyPointer || v["verified"] == true);
+                hub.record(true, name, start.elapsed(), ok);
             }
             let result = res?;
             if name == "status" {
                 return Ok(Outcome::Connected(result, hub.size()));
             }
-            if name == "calibrate" {
+            if matches!(label, Task::Calibrate | Task::VerifyPointer) {
                 return Ok(Outcome::Connected(
                     hub.control.call("status", &json!({}))?,
                     hub.size(),

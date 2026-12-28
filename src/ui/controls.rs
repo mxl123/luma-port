@@ -163,6 +163,9 @@ impl Desktop {
                 self.action("calibrate", json!({}));
             }
         });
+        if live && !self.shortcut_keys {
+            self.pointer_verification(ui);
+        }
         ui.horizontal(|ui| {
             if shortcut(
                 ui,
@@ -202,6 +205,59 @@ impl Desktop {
         if self.shortcut_keys && !compact {
             ui.add_space(6.);
             self.text_input(ui, ready);
+        }
+    }
+
+    pub(super) fn pointer_verification(&mut self, ui: &mut Ui) {
+        let frame = self
+            .hub
+            .video
+            .latest()
+            .ok()
+            .filter(|f| !f.map(self.size).landscape());
+        let ready = self.can_input() && self.task.is_none() && frame.is_some();
+        let running = self.task == Some(Task::VerifyPointer);
+        let label = if running {
+            "正在验证指针"
+        } else {
+            "验证并修复指针"
+        };
+        if ui
+            .add_enabled(
+                ready,
+                Button::new(label).min_size(vec2(ui.available_width(), 32.)),
+            )
+            .on_hover_text("如有偏移，将自动校准并再次验证。按 Esc 暂停。")
+            .on_disabled_hover_text("先连接控制板和竖屏镜像，确认投屏并恢复操控")
+            .clicked()
+        {
+            // An inconclusive result must not start a second automatic calibration.
+            self.auto_cal_attempt = frame.map(|f| (f.epoch, self.size));
+            self.action("verify_pointer", json!({"recover":true}));
+        }
+        if running {
+            note(ui, "请勿移动指针，按 Esc 暂停。");
+            return;
+        }
+        note(ui, "请竖屏并停在安全画面。只移动指针，不点击。");
+        if let Some(check) = self.hub.control.pointer_check() {
+            let c = colors(ui);
+            let valid = check["verified"] == true;
+            let text = match check["outcome"].as_str() {
+                Some("verified") if valid => "指针位置已验证",
+                Some("recovered") if valid => "已自动校准并通过验证",
+                Some("no_frames") => "投屏画面未更新，请检查投屏后再试。",
+                Some("not_seen") => "未看到指针移动，请核对手机和红色指针设置。",
+                Some("drift") => "指针有偏移，请验证并修复指针。",
+                Some("uncalibrated") => "指针未校准，请验证并修复指针。",
+                Some("recovery_failed") => "自动校准未通过验证，请检查红色指针后再试。",
+                _ => "指针验证未完成。",
+            };
+            let message = match check["error_pt"].as_f64() {
+                Some(pt) => format!("{text}  位移最大偏差 {pt:.1} pt"),
+                None => text.to_owned(),
+            };
+            ui.colored_label(if valid { c.online } else { c.error }, message);
         }
     }
 

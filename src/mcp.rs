@@ -51,6 +51,7 @@ macro_rules! params {
     }
 }
 params!(Point { x: f64, y: f64 });
+params!(VerifyPointer { recover: Option<bool> });
 params!(Tap { x:f64, y:f64, fast: Option<bool>, observe:Option<bool>, observe_region:Option<[f64;4]>, max_side:Option<u32> });
 params!(Hold { x:f64, y:f64, ms: Option<u64> });
 params!(Swipe { x1:f64, y1:f64, x2:f64, y2:f64, duration_ms:Option<u64> });
@@ -138,13 +139,15 @@ impl Phone {
         let start = Instant::now();
         let ctrl = self.hub.control.clone();
         let epoch = ctrl.input_epoch();
-        let result = async {
-            let val =
-                tokio::task::spawn_blocking(move || ctrl.call_at(name, &args, epoch)).await??;
-            Ok(success(val))
-        }
-        .await;
-        self.finish(name, start, result)
+        let result = tokio::task::spawn_blocking(move || ctrl.call_at(name, &args, epoch))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|v| v);
+        let ok = result
+            .as_ref()
+            .is_ok_and(|v| name != "verify_pointer" || v["verified"] == true);
+        self.hub.record(false, name, start.elapsed(), ok);
+        Ok(result.map(success).unwrap_or_else(fail))
     }
 
     async fn observe_tap(&self, p: Tap) -> Result<CallToolResult> {
@@ -230,7 +233,9 @@ impl Phone {
 
 #[tool_router]
 impl Phone {
-    #[tool(description = "Query ESP32 HID connection, calibration and transport status.")]
+    #[tool(
+        description = "Query ESP32 HID connection, calibration, transport and the latest pointer_check for this session. Does not move the pointer."
+    )]
     async fn status(&self) -> Reply {
         self.action("status", json!({})).await
     }
@@ -308,6 +313,17 @@ impl Phone {
     #[tool(description = "Move the pointer to x,y without clicking.")]
     async fn move_to(&self, Parameters(p): Parameters<Point>) -> Reply {
         self.action("move_to", json!(p)).await
+    }
+
+    #[tool(
+        description = "Move the pointer without clicking and verify its position in the mirror. Use a safe portrait screen with a visible red pointer. Set recover=true to allow one recalibration and recheck if needed (default false). Inspect verified and outcome before further input."
+    )]
+    async fn verify_pointer(&self, Parameters(p): Parameters<VerifyPointer>) -> Reply {
+        self.action(
+            "verify_pointer",
+            json!({"recover":p.recover.unwrap_or(false)}),
+        )
+        .await
     }
 
     #[tool(description = "Press at x,y for 1–2000 milliseconds (ms defaults to 800).")]

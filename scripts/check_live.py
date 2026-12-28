@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 PROTOCOL = "2025-06-18"
-TOOLS = set("""status screen_info set_screen_size stream_status screenshot tap move_to
+TOOLS = set("""status screen_info set_screen_size stream_status screenshot tap move_to verify_pointer
 long_press swipe type key scroll home_screen pointer_home wait_change observe_change
 safety_hold safety_status""".split())
 

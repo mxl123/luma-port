@@ -113,7 +113,8 @@ try {
     $init = Invoke-LumaPortRpc initialize @{protocolVersion='2025-06-18';capabilities=@{};clientInfo=@{name='desktop-test';version='1'}}
     if ($init.serverInfo.name -ne 'lumaport') { throw 'Unexpected server name' }
     $tools = (Invoke-LumaPortRpc 'tools/list' @{}).tools
-    if ($tools.Count -ne 18 -or 'set_screen_size' -notin $tools.name -or 'tap' -notin $tools.name) { throw 'Unexpected tools/list' }
+    if ($tools.Count -ne 19 -or 'set_screen_size' -notin $tools.name -or
+        'tap' -notin $tools.name -or 'verify_pointer' -notin $tools.name) { throw 'Unexpected tools/list' }
     $info = Invoke-LumaPortRpc 'tools/call' @{name='screen_info';arguments=@{}}
     $screen = $info.content[0].text | ConvertFrom-Json
     if (!$screen.width -or !$screen.height) { throw 'Invalid screen_info' }

@@ -14,7 +14,7 @@
 | Intel Mac | `macOS-Intel-x86_64.zip` |
 | Windows x64 | `Windows-x64.zip` |
 
-手动构建候选版时选择要验证的分支，取消勾选「Publish artifacts to a GitHub Release」。两个作业都用双客户端回放 600 帧合成视频。Windows 作业还解压自己的构建产物，启动程序，核对接收服务、18 个 MCP 工具和标题栏命中位置，最后正常关闭应用。测试关闭了局域网广播，实机发现和控制另按[验收步骤](production.md)检查。
+手动构建候选版时选择要验证的分支，取消勾选「Publish artifacts to a GitHub Release」。两个作业都用双客户端回放 600 帧合成视频。Windows 作业还解压自己的构建产物，启动程序，核对接收服务、19 个 MCP 工具和标题栏命中位置，最后正常关闭应用。测试关闭了局域网广播，实机发现和控制另按[验收步骤](production.md)检查。
 
 Mac 上可在苹果菜单的「关于本机」中查看芯片或处理器。两个平台分别编译并运行本机测试，两个 macOS 应用包各自使用临时签名。发布到 GitHub Release 时，工作流检查三个 ZIP 的完整性，并附上 `SHA256SUMS.txt`。在三个文件所在目录，macOS 可运行 `shasum -a 256 -c SHA256SUMS.txt`。只下载一个文件时可单独计算其哈希，Windows 使用 `Get-FileHash -Algorithm SHA256 <文件名>`，macOS 使用 `shasum -a 256 <文件名>`。
 

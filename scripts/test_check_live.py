@@ -72,7 +72,8 @@ class LiveCheck(unittest.TestCase):
     def test_connected_no_input_no_unknown_fields(self):
         result = check_live.check(self.settings, 0)
         self.assertEqual(self.calls, ["screen_info", "safety_status", "stream_status"])
-        self.assertEqual((result["tools"], result["distinct_frames"]), (18, 1))
+        self.assertEqual((result["tools"], result["distinct_frames"]), (19, 1))
+        self.assertIn("verify_pointer", check_live.TOOLS)
         self.assertEqual((result["stream_epoch"], result["latest_seq"]), (3, 57))
         self.assertTrue(result["paused"])
         self.assertEqual(result["sampled_decode_ms"]["p95"], 1.3)

@@ -12,7 +12,7 @@
   <a href="README.en.md">English</a> ·
   <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">自动构建</a> ·
   <a href="docs/build.md">构建与打包</a> ·
-  <a href="docs/mcp.md">18 个 MCP 工具</a> ·
+  <a href="docs/mcp.md">19 个 MCP 工具</a> ·
   <a href="docs/receiver.md">投屏排错</a> ·
   <a href="LICENSE">GPL-3.0-only</a>
 </p>
@@ -78,6 +78,8 @@ Windows 和 macOS 共用一套界面。连接和设置入口放在窗口标题�
 将示例中的整个 `url` 值替换为应用复制的地址。连接后可以先给客户端一条只读指令。
 
 > 调用 screen_info 和 status 检查设备及坐标范围，再用 screenshot 描述当前画面。先不要点击或输入。
+
+确认手机竖屏且页面没有敏感操作后，可在「设置 → 连接诊断」点「验证并修复指针」。也可让 MCP 客户端调用 `verify_pointer`，默认只移动指针并核对落点。传入 `recover=true` 可在需要时尝试一次校准并复验。先核对 `verified`，再决定是否点击。
 
 已知结果会出现在哪里时，可以让 `tap` 等待那块区域发生变化。下面是 `tools/call` 的 `params` 示例，在测试用的 414 × 736 竖屏计算器上点数字 8，观察右上方的数字区。
 

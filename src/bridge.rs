@@ -1,5 +1,7 @@
 //! The desktop is a replaceable consumer. Only an explicit Stop tears down
 //! the independent receiver. Dropping the desktop connection is a detach.
+#[cfg(test)]
+mod live_pointer;
 mod process;
 mod service;
 #[cfg(test)]

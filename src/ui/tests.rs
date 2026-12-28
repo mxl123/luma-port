@@ -229,6 +229,62 @@ impl Preview {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diagnostics_moves_the_pointer_only_after_explicit_request() -> Result<()> {
+    let mut p = Preview::new()?;
+    p.app.board.restored = true;
+    p.app.show_diagnostics = true;
+    let render = |app: &mut Desktop, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 740.))),
+            events,
+            ..Default::default()
+        };
+        app.ctx.clone().run(input, |ctx| app.render(ctx))
+    };
+    let click = |app: &mut Desktop| {
+        // Let the modal measure its scroll area before testing hit targets.
+        render(app, vec![]);
+        render(app, vec![]);
+        let at = render(app, vec![])
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == "验证并修复指针" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("verification button in diagnostics");
+        render(app, vec![Event::PointerMoved(at)]);
+        render(app, vec![button(at, true)]);
+        render(app, vec![button(at, false)]);
+        assert!(app.show_diagnostics, "modal closed by click at {at:?}");
+    };
+    p.app.pause(true);
+    click(&mut p.app);
+    assert!(p.app.task.is_none());
+    assert!(p.rx.try_iter().all(|line| line == "status"));
+    p.app.pause(false);
+    assert!(p.app.can_input());
+    click(&mut p.app);
+    assert!(p.app.task == Some(Task::VerifyPointer));
+    p.idle().await;
+    // A static picture cannot establish movement, even with a saved profile.
+    assert!(render(&mut p.app, vec![]).shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("投屏画面未更新"))
+    }));
+    assert_eq!(p.app.report()["desktop"]["verify_pointer"]["failed"], 1);
+    let lines = p.finish()?;
+    assert!(lines.iter().any(|line| line.starts_with("move ")));
+    assert_eq!(lines.last().map(String::as_str), Some("status"));
+    assert!(lines.iter().all(|line| matches!(
+        line.split_whitespace().next(),
+        Some("status" | "move" | "pace")
+    )));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preview_downsampling_does_not_change_esp_motion_or_clicks() -> Result<()> {
     async fn run(multiplier: u32) -> Result<Vec<String>> {
         let mut p = Preview::new()?;

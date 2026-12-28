@@ -96,6 +96,7 @@ impl Desktop {
                     let operation = match item.name {
                         "pointer" => "手势",
                         "calibrate" => "校准",
+                        "verify_pointer" => "验证指针",
                         "scroll" => "滚动",
                         "type" => "文字输入",
                         "key" => "按键",

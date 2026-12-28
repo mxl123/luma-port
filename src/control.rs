@@ -4,6 +4,7 @@
 
 mod frames;
 mod gesture;
+mod verification;
 pub use gesture::Gesture;
 mod profile;
 
@@ -87,11 +88,12 @@ pub struct Control {
     dimensions: Arc<RwLock<crate::Size>>,
     latest: FrameReader,
     input_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
-    estimate_grant: Arc<Mutex<Option<EstimateGrant>>>,
+    estimate_grant: Arc<Mutex<Option<InputSession>>>,
+    verification: Arc<Mutex<Option<(InputSession, Value)>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct EstimateGrant {
+struct InputSession {
     input_epoch: u64,
     stream: u64,
     dimensions: crate::Size,
@@ -112,6 +114,7 @@ impl Control {
             latest: Arc::new(latest),
             input_allowed: Arc::new(|| true),
             estimate_grant: Arc::default(),
+            verification: Arc::default(),
         }
     }
 
@@ -198,7 +201,7 @@ impl Control {
                     .landscape(),
             "请先确认竖屏投屏并恢复操控"
         );
-        *self.estimate_grant.lock().unwrap() = Some(EstimateGrant {
+        *self.estimate_grant.lock().unwrap() = Some(InputSession {
             input_epoch: epoch,
             stream,
             dimensions: image.dimensions(),
@@ -209,12 +212,7 @@ impl Control {
     pub fn mcp_estimates_allowed(&self) -> bool {
         let mut grant = self.estimate_grant.lock().unwrap();
         if let Some(g) = *grant {
-            if self.input_epoch() == g.input_epoch
-                && (self.input_allowed)()
-                && (self.latest)().is_ok_and(|(image, _, _, stream)| {
-                    g.stream == stream && g.dimensions == image.dimensions()
-                })
-            {
+            if self.is_current(g) {
                 return true;
             }
             *grant = None;
@@ -237,7 +235,9 @@ impl Control {
             self.interrupt();
             session.reset_pointer(state.fast);
         }
-        self.checked(state, result)
+        let mut status = self.checked(state, result)?;
+        status["pointer_check"] = self.pointer_check().unwrap_or(Value::Null);
+        Ok(status)
     }
 
     // Never allow a future input to silently reopen a port that disappeared.
@@ -265,6 +265,27 @@ impl Control {
 
     pub fn profiles(&self) -> Vec<ProfileSummary> {
         list_profiles(&self.dir)
+    }
+
+    #[cfg(test)]
+    pub fn copy_ring_style(&self, source: &std::path::Path) -> Result<()> {
+        // Use exactly the desktop's configured detector. Loading a missing
+        // motion file could import a legacy profile, so never do it here.
+        if source.join("motion.toml").is_file() {
+            let (w, h) = self.size();
+            let (config, _) = profile::load(source, w, h)?;
+            let mut state = self.try_lock()?;
+            state
+                .session
+                .as_mut()
+                .context("no test board")?
+                .actions
+                .cfg
+                .vision
+                .detector
+                .ring = config.vision.detector.ring;
+        }
+        Ok(())
     }
 
     pub fn suggest_size(&self, frame_w: u32, frame_h: u32) -> Option<SizeSuggestion> {
@@ -312,6 +333,7 @@ impl Control {
         status["width"] = json!(width);
         status["height"] = json!(height);
         status["calibrated"] = json!(calibrated);
+        status["pointer_check"] = Value::Null;
         Ok(status)
     }
 
@@ -404,7 +426,15 @@ impl Control {
         if matches!(command, Command::Status {}) {
             return self.refresh_status(&mut state);
         }
+        if let Command::VerifyPointer { recover } = command {
+            let result = self.verify_pointer(&mut state, epoch, recover);
+            return self.checked(&mut state, result);
+        }
         let session = self.admit(&mut state, epoch, fast)?;
+        if matches!(command, Command::Calibrate {}) {
+            self.verification.lock().unwrap().take();
+            self.estimate_grant.lock().unwrap().take();
+        }
         let result = session.execute(command, fast, &self.dir);
         if result.is_err() {
             // An acknowledgement could have been lost after the board moved.
@@ -517,6 +547,10 @@ impl Control {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Status {},
+    VerifyPointer {
+        #[serde(default)]
+        recover: bool,
+    },
     Tap {
         x: f64,
         y: f64,
@@ -619,6 +653,7 @@ impl Session {
         let a = &mut self.actions;
         let response = match command {
             Status {} => bail!("status must be read without an input permit"),
+            VerifyPointer { .. } => bail!("verification must bind the current stream and route"),
             Tap { x, y } => json!(a.tap(x, y)?),
             MoveTo { x, y } => json!(a.move_to(x, y)?),
             LongPress { x, y, ms } => {

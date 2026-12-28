@@ -149,7 +149,7 @@ impl Desktop {
         });
     }
 
-    fn diagnostics_body(&self, ui: &mut Ui) {
+    fn diagnostics_body(&mut self, ui: &mut Ui) {
         let c = colors(ui);
         let board = match self.board_link() {
             _ if self.task == Some(Task::Status) => "正在检查",
@@ -191,7 +191,7 @@ impl Desktop {
                     ("电脑与控制板", board),
                     ("手机输入", phone),
                     ("屏幕镜像", stream),
-                    ("指针", pointer),
+                    ("指针校准", pointer),
                 ] {
                     ui.colored_label(c.secondary, name);
                     ui.label(state);
@@ -202,6 +202,7 @@ impl Desktop {
             note(ui, "请在 iPhone 蓝牙设置中连接控制板。");
         } else if self.device.is_some() {
             note(ui, "请核对投屏与控制板连接的是同一部手机。");
+            self.pointer_verification(ui);
         }
         rule(ui);
         if let Ok(frame) = self.hub.video.latest() {

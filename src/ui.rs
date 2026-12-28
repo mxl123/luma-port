@@ -669,6 +669,15 @@ impl Desktop {
                         }
                         Err(e) => {
                             self.handle_job_error(prior, &e);
+                            if prior == Some(Task::VerifyPointer) {
+                                // Do not hide a transport error behind the diagnostics modal.
+                                if self.error.is_some() {
+                                    self.show_diagnostics = false;
+                                }
+                                if self.device.is_some() {
+                                    self.action("check_route", json!({}));
+                                }
+                            }
                             if prior == Some(Task::Type) {
                                 self.refocus_text = false;
                                 let confirmed = self.typed.load(Ordering::Acquire);

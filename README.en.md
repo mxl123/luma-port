@@ -12,7 +12,7 @@
   <a href="README.md">中文</a> ·
   <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">Automated builds</a> ·
   <a href="docs/build.md">Build and package</a> ·
-  <a href="docs/mcp.md">18 MCP tools</a> ·
+  <a href="docs/mcp.md">19 MCP tools</a> ·
   <a href="docs/receiver.md">Troubleshooting</a> ·
   <a href="LICENSE">GPL-3.0-only</a>
 </p>
@@ -80,6 +80,8 @@ Open Settings (设置), switch to the MCP tab and copy the full URL, JSON config
 Replace the entire `url` value with the address copied from the app. Start with a read-only prompt.
 
 > Call `screen_info` and `status` to check the device and coordinate range. Then use `screenshot` to describe what’s on screen. Don’t click or type yet.
+
+On a safe portrait screen, open Settings → Connection Diagnostics and choose Verify and Repair Pointer (验证并修复指针). MCP clients can call `verify_pointer` to move the pointer without clicking and check where it lands. Set `recover=true` to allow one calibration attempt and a second check if needed. Check `verified` before tapping.
 
 When you know where the result will appear, ask `tap` to watch that region. These example `params` for `tools/call` tap **8** in Calculator and watch the upper-right part of the display on the test phone’s 414 × 736 portrait grid.
 

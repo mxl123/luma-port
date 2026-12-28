@@ -37,6 +37,7 @@ pub(super) struct Guard {
     epoch: Arc<AtomicU64>,
     admitted: AtomicU64,
     dragging: AtomicBool,
+    verifying: AtomicBool,
     stream: Mutex<Option<Stream>>,
     gesture: Mutex<Option<Arc<super::Gesture>>>,
     observation: Mutex<Option<Observation>>,
@@ -49,6 +50,7 @@ impl Guard {
             epoch,
             admitted: AtomicU64::new(0),
             dragging: AtomicBool::new(false),
+            verifying: AtomicBool::new(false),
             stream: Mutex::new(None),
             gesture: Mutex::new(None),
             observation: Mutex::new(None),
@@ -57,6 +59,14 @@ impl Guard {
 
     pub fn admit(&self, epoch: u64) -> bool {
         self.admitted.swap(epoch, SeqCst) != epoch
+    }
+
+    pub(super) fn verifying(&self, active: bool) {
+        self.verifying.store(active, SeqCst);
+    }
+
+    pub(super) fn verification_frame(&self) -> Result<Frame> {
+        Ok(self.read()?.0)
     }
 
     pub(super) fn observe(&self, value: Option<Observation>) -> Option<Observation> {
@@ -91,9 +101,13 @@ impl Guard {
             return Ok(());
         }
         let pressing = matches!(verb, Some("press" | "click"));
+        let verifying = self.verifying.load(SeqCst);
+        if verifying {
+            ensure!(matches!(verb, Some("move" | "pace")), "指针验证仅允许移动");
+        }
         // The timed drag also calls this hook with "move" between segments.
         // Check the same stream throughout, including a rotate-and-return.
-        if pressing || self.dragging.load(SeqCst) {
+        if pressing || self.dragging.load(SeqCst) || verifying {
             let stream = *self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
             if let Some(s) = stream {
                 let (frame, _) = self.read()?;

@@ -204,6 +204,7 @@ async fn handshake_tools_and_access_boundaries() -> Result<()> {
             "screenshot",
             "tap",
             "move_to",
+            "verify_pointer",
             "long_press",
             "swipe",
             "type",
@@ -387,6 +388,34 @@ async fn result_region_is_validated_before_hid_and_returns_first_change() -> Res
         hub.control.disconnect()?;
         let lines = board.join().unwrap()?;
         assert_eq!(lines.iter().filter(|s| s.starts_with("click")).count(), 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pointer_check_requires_opt_in_for_recovery_and_respects_pause() -> Result<()> {
+    serve(|hub, port| {
+        let board = board(&hub)?;
+        let mut c = Client::open(port)?;
+        c.initialize()?;
+        hub.video.publish(180, 320, vec![24; 180 * 320 * 3]);
+        let initial = text(&c.ok("status", json!({}))?)?;
+        assert_eq!(initial.get("pointer_check"), Some(&Value::Null));
+        let report = text(&c.ok("verify_pointer", json!({}))?)?;
+        assert_eq!(report["outcome"], "uncalibrated");
+        assert_eq!(report["verified"], false);
+        assert_eq!(report["recovered"], false);
+        assert_eq!(text(&c.ok("status", json!({}))?)?["pointer_check"], report);
+        c.ok("safety_hold", json!({}))?;
+        assert_eq!(
+            c.call("verify_pointer", json!({"recover":true}))?["isError"],
+            true
+        );
+        assert!(text(&c.ok("status", json!({}))?)?["pointer_check"].is_null());
+        hub.control.disconnect()?;
+        let lines = board.join().unwrap()?;
+        assert!(lines.iter().all(|line| line == "status"), "{lines:?}");
         Ok(())
     })
     .await
