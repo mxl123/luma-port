@@ -36,6 +36,22 @@ pub mod gate;
 pub use config::{Config, SourceKind};
 pub use device::ClientMouse;
 
+/// The board may still be holding a button. Keep this context and the original
+/// link error downcastable so the host can revoke input even on a device NACK.
+#[derive(Debug)]
+pub struct ReleaseFailed;
+
+impl std::fmt::Display for ReleaseFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("无法确认按键已松开，请检查控制板")
+    }
+}
+
+fn failed_with_release(stage: &str, cause: &anyhow::Error, release: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{stage} failed: {cause:#}; release failed: {release:#}; button state unknown");
+    release.context(detail)
+}
+
 const POST_CLICK_PARK_SETTLE_MS: u64 = 80;
 
 pub struct Actions {
@@ -978,7 +994,8 @@ impl Actions {
     /// need a fresh permit minted by `guard` and are refused under a hold; `release` always goes
     /// through; everything else (pointer motion, status) is unrestricted here.
     fn send(&mut self, line: &str) -> Result<String> {
-        match gate::classify_line(line) {
+        let class = gate::classify_line(line);
+        match class {
             gate::LineClass::Press(verb) => {
                 if let Some(reason) = gate::hold_reason(&self.state_dir) {
                     return Err(anyhow::Error::new(gate::GuardDenied(gate::Denial::new("safety_hold", "hold", "?", &format!("emergency hold is set ({reason})")))));
@@ -996,6 +1013,9 @@ impl Actions {
         let res = self.client.command(line);
         if res.is_err() {
             self.route_verified_at = None;
+        }
+        if class == gate::LineClass::Release {
+            return res.context(ReleaseFailed);
         }
         Ok(res?)
     }
@@ -1317,7 +1337,9 @@ impl Actions {
     pub fn long_press(&mut self, x: f64, y: f64, ms: u64) -> Result<TapReport> {
         self.foreground_gate("long_press")?;
         self.guard(gate::GateAction::LongPress { x, y, hold_ms: ms }, gate::Phase::Pre, None)?;
-        self.press_at(x, y, ms.clamp(100, 10_000), "long_press")
+        // The desktop validates against the firmware's 1..=2000 ms range.
+        let hold = if self.desktop { ms.clamp(1, 2_000) } else { ms.clamp(100, 10_000) };
+        self.press_at(x, y, hold, "long_press")
     }
 
     /// All pointer press paths share this final weak-candidate identity gate, independent of
@@ -1492,7 +1514,7 @@ impl Actions {
             self.motion.forget();
             return match rel {
                 Ok(_) => Err(e.into()),
-                Err(release) => Err(anyhow!("press failed: {e}; release failed: {release}; button state unknown")),
+                Err(release) => Err(failed_with_release("press", &e, release)),
             };
         }
         let press_ms = iphone_mcp_motion::timing::ms(t_press.elapsed());
@@ -1508,9 +1530,9 @@ impl Actions {
         let release_ms = iphone_mcp_motion::timing::ms(t_release.elapsed());
         if res.is_err() || rel.is_err() { self.motion.forget(); }
         let scheduled_ms = match (res, rel) {
-            (Err(drag), Err(release)) => bail!("drag failed: {drag:#}; release failed: {release}; button state unknown"),
+            (Err(drag), Err(release)) => return Err(failed_with_release("drag", &drag, release)),
             (Err(drag), _) => return Err(drag),
-            (Ok(_), Err(release)) => bail!("release failed: {release}; button state unknown"),
+            (Ok(_), Err(release)) => return Err(release),
             (Ok(scheduled), Ok(_)) => scheduled,
         };
         Ok(SwipeReport {

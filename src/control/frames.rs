@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         Arc, Mutex,
     },
     time::{Duration, SystemTime},
@@ -36,6 +36,7 @@ pub(super) struct Guard {
     latest: FrameReader,
     epoch: Arc<AtomicU64>,
     admitted: AtomicU64,
+    dragging: AtomicBool,
     stream: Mutex<Option<Stream>>,
     gesture: Mutex<Option<Arc<super::Gesture>>>,
     observation: Mutex<Option<Observation>>,
@@ -47,6 +48,7 @@ impl Guard {
             latest,
             epoch,
             admitted: AtomicU64::new(0),
+            dragging: AtomicBool::new(false),
             stream: Mutex::new(None),
             gesture: Mutex::new(None),
             observation: Mutex::new(None),
@@ -80,21 +82,30 @@ impl Guard {
     // Called *after* a possible reconnect and immediately before writing a line.
     // Always let a swipe release its button, even while paused.
     pub fn before_send(&self, line: &str) -> Result<()> {
-        match line.split_ascii_whitespace().next() {
-            Some("status" | "release" | "releaseall") => return Ok(()),
-            Some("press" | "click") => {
-                let stream = *self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
-                if let Some(s) = stream {
-                    let (frame, _) = self.read()?;
+        let verb = line.split_ascii_whitespace().next();
+        if matches!(verb, Some("release" | "releaseall")) {
+            self.dragging.store(false, SeqCst);
+            return Ok(());
+        }
+        if verb == Some("status") {
+            return Ok(());
+        }
+        let pressing = matches!(verb, Some("press" | "click"));
+        // The timed drag also calls this hook with "move" between segments.
+        // Check the same stream throughout, including a rotate-and-return.
+        if pressing || self.dragging.load(SeqCst) {
+            let stream = *self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
+            if let Some(s) = stream {
+                let (frame, _) = self.read()?;
+                if pressing {
                     let max_age = Duration::from_millis(if s.visual { 800 } else { 1500 });
                     ensure!(frame.age() <= max_age, "投屏画面过期，已取消按下操作");
-                    ensure!(
-                        !ScreenMap::detect(&frame.image, s.screen.w, s.screen.h).landscape(),
-                        "屏幕方向已变化，已取消按下操作"
-                    );
                 }
+                ensure!(
+                    !ScreenMap::detect(&frame.image, s.screen.w, s.screen.h).landscape(),
+                    "屏幕方向已变化，已取消动作"
+                );
             }
-            _ => {}
         }
         if let Some(obs) = self.observation.lock().unwrap().as_mut() {
             let latest = obs.video.latest()?;
@@ -107,7 +118,11 @@ impl Guard {
                 obs.frame = latest;
             }
         }
-        self.check()
+        self.check()?;
+        if verb == Some("press") {
+            self.dragging.store(true, SeqCst);
+        }
+        Ok(())
     }
 
     /// Reconnection or geometry changes invalidate the cached pointer. During

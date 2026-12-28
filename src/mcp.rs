@@ -310,7 +310,7 @@ impl Phone {
         self.action("move_to", json!(p)).await
     }
 
-    #[tool(description = "Press at x,y for ms milliseconds (default 800).")]
+    #[tool(description = "Press at x,y for 1–2000 milliseconds (ms defaults to 800).")]
     async fn long_press(&self, Parameters(p): Parameters<Hold>) -> Reply {
         self.action("long_press", json!(p)).await
     }

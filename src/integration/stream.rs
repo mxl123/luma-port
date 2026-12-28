@@ -75,6 +75,70 @@ fn delayed_start_does_not_blame_previous_work_on_the_timer() {
     }
 }
 
+// The source repeats every 120 pictures. Its first IDR has sequence 1.
+fn cursor_center(seq: u64) -> (u32, u32) {
+    let i = ((seq - 1) % 120) as u32;
+    (50 + i * 8 + 24, 80 + (i * 30 % 3300).abs_diff(1650) + 24)
+}
+
+fn verify_picture(shot: &Value, side: u32) -> Result<u64> {
+    let seq = text(shot)?["seq"].as_u64().context("missing sequence")?;
+    ensure!(seq > 0, "zero screenshot sequence");
+    let rgb = image(shot)?;
+    ensure!(
+        rgb.dimensions() == (1080 * side / 1920, side),
+        "wrong cached size at MCP {side}, seq {seq}"
+    );
+    let (cx, cy) = cursor_center(seq);
+    // Two diagonally opposite points well inside the 48px square avoid JPEG
+    // edge bleed and distinguish adjacent frames even at a turn.
+    for (x, y) in [(cx - 12, cy - 12), (cx + 12, cy + 12)] {
+        let p = rgb.get_pixel(x * rgb.width() / 1080, y * rgb.height() / 1920);
+        ensure!(
+            p[0] > 180 && p[1] < 80 && p[2] < 80,
+            "stale cursor at MCP {side}, seq {seq}"
+        );
+    }
+    Ok(seq)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_jpeg_with_current_sequence_fails_replay() -> Result<()> {
+    serve(|hub, port| {
+        let mut send = crate::receiver::test_stream::moving_screen(hub.video.clone(), || {});
+        let mut client = Client::open(port)?;
+        client.initialize()?;
+        send(0);
+        let first = client.ok("screenshot", json!({"max_side":640}))?;
+        send(1);
+        let mut next = client.ok("screenshot", json!({"max_side":640}))?;
+        assert_eq!(verify_picture(&next, 640)?, 2);
+        next["content"][0] = first["content"][0].clone();
+        assert!(verify_picture(&next, 640).is_err(), "stale JPEG accepted");
+        Ok(())
+    })
+    .await
+}
+
+fn check_coverage(side: u32, first: u64, last: u64, terminal: u64, count: u64) -> Result<()> {
+    ensure!(
+        first > 0 && last > first,
+        "MCP {side} did not advance during replay ({first}..{last})"
+    );
+    ensure!(
+        terminal == count && terminal >= last,
+        "MCP {side} ended on {terminal}, expected {count} after {last}"
+    );
+    Ok(())
+}
+
+#[test]
+fn final_fetch_cannot_mask_a_frozen_client_or_a_missing_last_frame() {
+    assert!(check_coverage(640, 1, 1, 240, 240).is_err());
+    assert!(check_coverage(1024, 2, 232, 239, 240).is_err());
+    assert!(check_coverage(1024, 2, 232, 240, 240).is_ok());
+}
+
 fn replay(hub: Hub, port: u16, count: u64, fps: u64) -> Result<()> {
     let (wake, frames) = mpsc::sync_channel(1);
     let mut send = crate::receiver::test_stream::moving_screen(hub.video.clone(), move || {
@@ -91,21 +155,22 @@ fn replay(hub: Hub, port: u16, count: u64, fps: u64) -> Result<()> {
             let mut client = Client::open(port)?;
             client.initialize()?;
             let mut timings = vec![];
-            let mut seq = 0;
+            let mut first = 0;
+            let mut last = 0;
             thread::sleep(start.saturating_duration_since(Instant::now()));
             while Instant::now() < until {
                 let at = Instant::now();
                 let shot = client.ok("screenshot", json!({"max_side":side}))?;
                 timings.push(at.elapsed());
-                let next = text(&shot)?["seq"].as_u64().context("missing sequence")?;
-                ensure!(next >= seq, "MCP frame went backwards");
-                seq = next;
-                if timings.len() % 25 == 1 {
-                    ensure!(image(&shot)?.height() == side, "wrong cached side");
+                let next = verify_picture(&shot, side)?;
+                ensure!(next >= last, "MCP {side} frame went backwards");
+                if first == 0 {
+                    first = next;
                 }
+                last = next;
                 thread::sleep(Duration::from_millis(160).saturating_sub(at.elapsed()));
             }
-            Ok((side, timings))
+            Ok((side, client, first, last, timings))
         }));
     }
     let view = hub.clone();
@@ -147,9 +212,8 @@ fn replay(hub: Hub, port: u16, count: u64, fps: u64) -> Result<()> {
         send(i as usize);
         let f = hub.video.latest()?;
         ensure!(f.seq == i + 1, "missing output for payload {i}");
-        let x = 50 + (i as usize % 120) * 8 + 24;
-        let y = 80 + ((i as i32 % 120) * 30 % 3300 - 1650).unsigned_abs() as usize + 24;
-        let point = f.rgb.get_pixel(x as _, y as _);
+        let (x, y) = cursor_center(f.seq);
+        let point = f.rgb.get_pixel(x, y);
         ensure!(point[0] > 200 && point[1] < 65, "stale cursor at frame {i}");
         let end = Instant::now();
         sent.push(Sent {
@@ -203,8 +267,13 @@ fn replay(hub: Hub, port: u16, count: u64, fps: u64) -> Result<()> {
         report(name, samples);
     }
     for t in clients {
-        let (side, times) = t.join().unwrap()?;
-        ensure!(!times.is_empty(), "missing MCP samples");
+        let (side, mut client, first, last, times) = t.join().unwrap()?;
+        // A delayed sender can outlive the scheduled end. Reuse each client's
+        // connection after publication and keep this fetch out of the timings.
+        let shot = client.ok("screenshot", json!({"max_side":side}))?;
+        let terminal = verify_picture(&shot, side)?;
+        check_coverage(side, first, last, terminal, count)?;
+        println!("MCP {side} sampled {first}..{last}, final sequence {terminal}");
         report(&format!("mcp_{side}"), times);
     }
     Ok(())

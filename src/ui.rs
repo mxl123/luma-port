@@ -66,6 +66,32 @@ enum Msg {
     SaveFailed(String),
 }
 
+#[derive(Clone, Copy)]
+struct SizeChange {
+    size: Size,
+    source: Size,
+    stream: Option<u64>,
+    retries: u8,
+    ready: Instant,
+}
+
+impl SizeChange {
+    fn current(self, hub: &Hub) -> bool {
+        self.stream == hub.video.preview().0.map(|f| f.epoch)
+    }
+
+    fn retry(&mut self, error: &anyhow::Error) -> bool {
+        // A controller operation can occupy the link across the first frame.
+        // Never repeat validation, disk or transport failures.
+        if self.retries >= 4 || !error.to_string().starts_with("busy:") {
+            return false;
+        }
+        self.ready = Instant::now() + Duration::from_millis(200 << self.retries);
+        self.retries += 1;
+        true
+    }
+}
+
 #[derive(Default)]
 struct BoardUi {
     retry: reconnect::Retry,
@@ -116,6 +142,7 @@ pub struct Desktop {
     detected_model: Option<String>,
     suggested: Option<Size>,
     manual_size_override: bool,
+    size_change: Option<SizeChange>,
     auto_sized_epoch: Option<u64>,
     auto_cal_attempt: Option<(u64, Size)>,
     auto_cal_note: Option<String>,
@@ -299,6 +326,7 @@ impl Desktop {
             detected_model: None,
             suggested: None,
             manual_size_override: false,
+            size_change: None,
             auto_sized_epoch: None,
             auto_cal_attempt: None,
             auto_cal_note: None,
@@ -364,6 +392,16 @@ impl Desktop {
         });
     }
 
+    fn reset_adaptation(&mut self) {
+        self.size_change = None;
+        self.manual_size_override = false;
+        self.detected_model = None;
+        self.suggested = None;
+        self.auto_sized_epoch = None;
+        self.auto_cal_attempt = None;
+        self.auto_cal_note = None;
+    }
+
     fn stop_air(&mut self, switch: bool) {
         let Some(stop) = self.stop.take() else {
             return;
@@ -372,6 +410,7 @@ impl Desktop {
         self.cancel_pointer();
         self.hub.control.interrupt();
         self.hub.video.stop();
+        self.reset_adaptation();
         self.pin_visible = false;
         self.typing.clear();
         if switch {
@@ -390,14 +429,9 @@ impl Desktop {
         self.air = "启动中".into();
         self.receiver_error = None;
         self.hub.control.interrupt();
-        self.suggested = None;
+        self.reset_adaptation();
         self.hub.video.reset(true);
         self.pin_visible = false;
-        self.detected_model = None;
-        self.auto_sized_epoch = None;
-        self.auto_cal_attempt = None;
-        self.auto_cal_note = None;
-        self.manual_size_override = false;
         let (stop, rx) = tokio::sync::oneshot::channel();
         self.stop = Some(stop);
         let tx = self.tx.clone();
@@ -438,6 +472,25 @@ impl Desktop {
     fn maybe_auto_adapt(&mut self) {
         if self.task.is_some() {
             return;
+        }
+        // A retry belongs to the original frame generation and initial size.
+        // An explicit desktop selection replaces this request; a size change
+        // through MCP also takes precedence.
+        if let Some(change) = self.size_change.take() {
+            if !self.manual_size_override
+                && change.current(&self.hub)
+                && self.hub.size() == change.source
+            {
+                if change.ready <= Instant::now() {
+                    self.start_size_change(change, true);
+                } else {
+                    self.ctx.request_repaint_after(
+                        change.ready.saturating_duration_since(Instant::now()),
+                    );
+                    self.size_change = Some(change);
+                }
+                return;
+            }
         }
         // 1. Auto-detect screen size from the first confirmed frame if model wasn't reported.
         if let Ok(frame) = self.hub.video.latest() {
@@ -532,6 +585,7 @@ impl Desktop {
                     self.stopping = false;
                     self.hub.control.interrupt();
                     self.hub.video.stop();
+                    self.reset_adaptation();
                     self.typing.clear();
                     self.air = "已停止".into();
                     self.receiver_error = err;
@@ -546,18 +600,16 @@ impl Desktop {
                         self.typing.clear();
                         self.pin_visible = false;
                         self.air = "等待投屏".into();
-                        self.detected_model = None;
-                        self.suggested = None;
-                        self.manual_size_override = false;
-                        self.auto_sized_epoch = None;
-                        self.auto_cal_attempt = None;
-                        self.auto_cal_note = None;
+                        self.reset_adaptation();
                     }
                     receiver::Event::PinPrompt => {
                         self.pin_visible = true;
                         self.air = "请在手机输入配对码".into();
                     }
                     receiver::Event::ClientInfo { model } => {
+                        if !matches!(self.task, Some(Task::Size | Task::AutoSize)) {
+                            self.size_change = None;
+                        }
                         let suggestion = self.hub.control.suggest_for_model(&model);
                         self.suggested = suggestion.as_ref().map(|s| (s.width, s.height));
                         self.detected_model = suggestion.map(|s| s.label);
@@ -582,8 +634,32 @@ impl Desktop {
                     self.input.pending = None;
                     let prior = self.task.take();
                     let flashed = self.board.progress.take().is_some();
-                    if res.is_ok() && prior == Some(Task::Size) {
-                        self.manual_size_override = true;
+                    if matches!(prior, Some(Task::Size | Task::AutoSize)) {
+                        let Some(mut change) = self.size_change.take() else {
+                            continue;
+                        };
+                        // A late result must not reinstate the previous phone's override.
+                        let expected = if res.is_ok() {
+                            change.size
+                        } else {
+                            change.source
+                        };
+                        if !change.current(&self.hub) || expected != self.hub.size() {
+                            continue;
+                        }
+                        if prior == Some(Task::AutoSize)
+                            && res.as_ref().is_err_and(|e| change.retry(e))
+                        {
+                            self.size_change = Some(change);
+                            continue;
+                        }
+                        if prior == Some(Task::AutoSize) && res.is_err() {
+                            // Never auto-calibrate the old size after giving up.
+                            self.auto_cal_attempt = change.stream.map(|id| (id, change.source));
+                        }
+                        if res.is_ok() && prior == Some(Task::Size) {
+                            self.manual_size_override = true;
+                        }
                     }
                     match res {
                         Err(e) if prior == Some(Task::Reconnect) => self.retry_failed(&e),

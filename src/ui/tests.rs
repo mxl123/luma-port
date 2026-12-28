@@ -374,6 +374,169 @@ async fn wheel_accumulates_subpixel_steps_and_drops_stale_or_modified_input() ->
     Ok(())
 }
 
+struct SizingBoard {
+    wait: Receiver<()>,
+    release: Sender<()>,
+    worker: std::thread::JoinHandle<Result<Vec<String>>>,
+}
+
+// Stall the first status query after the simulated board has connected.
+fn sizing_board(app: &mut Desktop) -> Result<SizingBoard> {
+    let (entered, wait) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let queries = std::cell::Cell::new(0);
+    let board = crate::integration::watched_board(&app.hub, move |line| {
+        if line == "status" {
+            queries.set(queries.get() + 1);
+            if queries.get() == 2 {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+    })?;
+    app.device = Some(json!({"route":"ble","calibrated":true}));
+    app.hub.control.set_paused(true);
+    app.hub.video.publish(414, 736, vec![0; 414 * 736 * 3]);
+    Ok(SizingBoard {
+        wait,
+        release,
+        worker: board,
+    })
+}
+
+async fn finish_size(app: &mut Desktop) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.task.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            app.poll();
+        }
+    })
+    .await
+    .expect("screen-size worker did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn size_change_from_the_previous_phone_cannot_disable_new_phone_detection() -> Result<()> {
+    let mut app = desktop();
+    let board = sizing_board(&mut app)?;
+    app.apply_size((375, 667), false);
+    board.wait.recv_timeout(Duration::from_secs(3))?;
+    app.hub.video.clear();
+    app.tx
+        .send(Msg::Air(receiver::Event::Disconnected))
+        .unwrap();
+    app.tx
+        .send(Msg::Air(receiver::Event::ClientInfo {
+            model: "iPhone15,2".into(),
+        }))
+        .unwrap();
+    app.hub.video.publish(786, 1704, vec![0; 786 * 1704 * 3]);
+    app.poll();
+    board.release.send(())?;
+    finish_size(&mut app).await;
+    assert_eq!(app.hub.size(), (414, 736));
+    assert!(!app.manual_size_override);
+    app.maybe_auto_adapt();
+    finish_size(&mut app).await;
+    assert_eq!(app.hub.size(), (393, 852));
+    app.hub.control.disconnect()?;
+    assert!(board
+        .worker
+        .join()
+        .unwrap()?
+        .iter()
+        .all(|line| line == "status"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_receiver_drops_manual_size_even_if_disconnect_is_ignored() -> Result<()> {
+    let mut app = desktop();
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    app.stop = Some(stop);
+    app.hub.video.publish(414, 736, vec![0; 414 * 736 * 3]);
+    app.apply_size((375, 667), false);
+    finish_size(&mut app).await;
+    assert!(app.manual_size_override);
+    app.stop_air(false);
+    rx.await?;
+    app.tx
+        .send(Msg::Air(receiver::Event::Disconnected))
+        .unwrap();
+    app.tx.send(Msg::Stopped(None)).unwrap();
+    app.poll();
+    // Mimic reception from a new phone without starting an AirPlay listener.
+    app.hub.video.reset(false);
+    app.tx
+        .send(Msg::Air(receiver::Event::ClientInfo {
+            model: "iPhone15,2".into(),
+        }))
+        .unwrap();
+    app.hub.video.publish(786, 1704, vec![0; 786 * 1704 * 3]);
+    app.poll();
+    app.maybe_auto_adapt();
+    finish_size(&mut app).await;
+    assert_eq!(app.hub.size(), (393, 852));
+    Ok(())
+}
+
+async fn first_frame_while_busy(app: &mut Desktop) -> Result<SizingBoard> {
+    let board = sizing_board(app)?;
+    let control = app.hub.control.clone();
+    let query = std::thread::spawn(move || control.call("status", &json!({})));
+    board.wait.recv_timeout(Duration::from_secs(3))?;
+    app.tx
+        .send(Msg::Air(receiver::Event::ClientInfo {
+            model: "iPhone15,2".into(),
+        }))
+        .unwrap();
+    app.poll();
+    app.maybe_auto_adapt();
+    finish_size(app).await;
+    assert_eq!(app.hub.size(), (414, 736));
+    board.release.send(())?;
+    query.join().unwrap()?;
+    Ok(board)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_first_frame_retries_model_size_without_another_frame() -> Result<()> {
+    let mut app = desktop();
+    let board = first_frame_while_busy(&mut app).await?;
+    // The phone has gone still. No new model report or video frame will arrive.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.maybe_auto_adapt();
+    finish_size(&mut app).await;
+    assert_eq!(app.hub.size(), (393, 852));
+    assert!(app.error.is_none());
+    app.hub.control.disconnect()?;
+    assert!(board
+        .worker
+        .join()
+        .unwrap()?
+        .iter()
+        .all(|line| line == "status"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_first_frame_does_not_overwrite_a_later_manual_selection() -> Result<()> {
+    let mut app = desktop();
+    let board = first_frame_while_busy(&mut app).await?;
+    app.apply_size((375, 667), false);
+    finish_size(&mut app).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.maybe_auto_adapt();
+    finish_size(&mut app).await;
+    assert_eq!(app.hub.size(), (375, 667));
+    app.hub.control.disconnect()?;
+    assert_eq!(
+        board.worker.join().unwrap()?,
+        ["status", "status", "status"]
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_size_change_does_not_disable_future_adaptation() -> Result<()> {
     let mut app = desktop();

@@ -42,13 +42,34 @@ impl PreviewWindow {
 }
 
 impl Desktop {
-    pub(super) fn report(&self) -> Value {
-        let route = match self.device.as_ref().and_then(|v| v["route"].as_str()) {
+    fn board_link(&self) -> &'static str {
+        match self.device.as_ref().and_then(|v| v["endpoint"].as_str()) {
+            Some(s) if s.starts_with("serial:") => "usb",
+            Some(s) if s.starts_with("tcp:") => "wifi",
+            _ if self.device.is_some() => "connected",
+            _ if self.prefs.reconnect.is_some() => "reconnecting",
+            _ => "disconnected",
+        }
+    }
+
+    fn phone_route(&self) -> &'static str {
+        match self.device.as_ref().and_then(|v| v["route"].as_str()) {
             Some("ble") => "ble",
             Some("usb") => "usb",
             Some(_) => "none",
             None => "disconnected",
-        };
+        }
+    }
+
+    fn mirror_state(&self) -> &'static str {
+        match self.hub.video.preview() {
+            (None, _) => "disconnected",
+            (Some(_), true) => "unconfirmed",
+            (Some(_), false) => "connected",
+        }
+    }
+
+    pub(super) fn report(&self) -> Value {
         json!({
             "version":env!("CARGO_PKG_VERSION"),
             "os":std::env::consts::OS,
@@ -58,7 +79,9 @@ impl Desktop {
             "next_long_side":self.display.tier().spec().0,
             "stream":self.hub.video.info(),
             "preview":self.preview_window.report(),
-            "route":route,
+            "board_link":self.board_link(),
+            "route":self.phone_route(),
+            "mirror":self.mirror_state(),
             "paused":self.hub.control.paused(),
             "calibrated":self.device.as_ref().is_some_and(|v|v["calibrated"]==true),
             "screen":self.hub.size(),
@@ -102,6 +125,16 @@ impl Desktop {
                 self.diagnostics_body(ui);
             });
         ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.task.is_none() && self.device.is_some(),
+                    Button::new("检查连接"),
+                )
+                .on_hover_text("只读取控制板状态，不发送点击或按键")
+                .clicked()
+            {
+                self.action("status", json!({}));
+            }
             if ui.button("复制诊断数据").clicked() {
                 ui.ctx()
                     .copy_text(serde_json::to_string_pretty(&self.report()).unwrap());
@@ -118,6 +151,59 @@ impl Desktop {
 
     fn diagnostics_body(&self, ui: &mut Ui) {
         let c = colors(ui);
+        let board = match self.board_link() {
+            _ if self.task == Some(Task::Status) => "正在检查",
+            "usb" => "USB 已连接",
+            "wifi" => "Wi-Fi 已连接",
+            "connected" => "已连接",
+            "reconnecting" => "正在重连",
+            _ => "未连接",
+        };
+        let phone = match self.phone_route() {
+            "ble" => "蓝牙 HID 已连接",
+            "usb" => "USB HID 已连接",
+            "none" => "等待手机连接",
+            _ => "未连接",
+        };
+        let stream = match self.mirror_state() {
+            "unconfirmed" => "等待确认",
+            "connected" => "正在投屏",
+            _ => "未连接",
+        };
+        let pointer = if self.hub.control.paused() {
+            "操控已暂停"
+        } else if self.device.is_none() {
+            "未检查"
+        } else if self
+            .device
+            .as_ref()
+            .is_some_and(|d| d["calibrated"] == true)
+        {
+            "已保存校准"
+        } else {
+            "未校准"
+        };
+        Grid::new("connection_state")
+            .min_col_width(100.)
+            .spacing(vec2(10., 6.))
+            .show(ui, |ui| {
+                for (name, state) in [
+                    ("电脑与控制板", board),
+                    ("手机输入", phone),
+                    ("屏幕镜像", stream),
+                    ("指针", pointer),
+                ] {
+                    ui.colored_label(c.secondary, name);
+                    ui.label(state);
+                    ui.end_row();
+                }
+            });
+        if self.phone_route() == "none" {
+            note(ui, "请在 iPhone 蓝牙设置中连接控制板。");
+        } else if self.device.is_some() {
+            note(ui, "请核对投屏与控制板连接的是同一部手机。");
+        }
+        rule(ui);
         if let Ok(frame) = self.hub.video.latest() {
             ui.label(format!(
                 "{} × {}     ·     {}",
@@ -186,6 +272,31 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_distinguishes_board_phone_and_confirmed_mirror() {
+        let ctx = Context::default();
+        let dir = std::env::temp_dir().join(format!("lumaport-health-{}", secret()));
+        let prefs = Settings::create(&dir);
+        let mut app = Desktop::with_settings(&ctx, dir, prefs, None);
+        assert_eq!(app.report()["board_link"], "disconnected");
+        app.device = Some(json!({"route":"none","endpoint":"serial:private","ble":"advertising"}));
+        assert_eq!(app.report()["board_link"], "usb");
+        assert_eq!(app.report()["route"], "none");
+        app.hub.video.reset(true);
+        app.hub.video.publish(180, 320, vec![16; 180 * 320 * 3]);
+        assert_eq!(app.report()["mirror"], "unconfirmed");
+        let epoch = app.hub.video.preview().0.unwrap().epoch;
+        assert!(app.hub.video.confirm(epoch));
+        app.device = Some(json!({"route":"ble","endpoint":"tcp:private","calibrated":true}));
+        let report = app.report();
+        assert_eq!(report["board_link"], "wifi");
+        assert_eq!(report["route"], "ble");
+        assert_eq!(report["mirror"], "connected");
+        assert!(!report.to_string().contains("private"));
+        app.hub.video.stop();
+        assert_eq!(app.report()["mirror"], "disconnected");
+    }
 
     #[test]
     fn report_uses_known_fields_and_never_copies_private_values() {

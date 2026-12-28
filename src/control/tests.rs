@@ -5,6 +5,8 @@ use iphone_mcp_link::mock::MockTransport;
 use iphone_mcp_motion::{MotionConfig, Screen};
 use std::{fs, time::SystemTime};
 
+mod swipe;
+
 #[derive(Default, Clone)]
 struct Rig {
     lines: Arc<Mutex<Vec<String>>>,
@@ -142,6 +144,30 @@ fn checked_mode_never_taps_without_mirror_and_bad_arguments_do_not_reach_board()
     assert_eq!(rig.count("scroll 2 0"), 1);
     c.disconnect()?;
     assert!(c.call("status", &json!({})).is_err());
+    Ok(())
+}
+
+#[test]
+fn long_press_preserves_every_supported_duration_on_the_wire() -> Result<()> {
+    let fixture = Fixture::new();
+    let c = fixture.controller();
+    let rig = Rig::default();
+    c.set_fast(true)?;
+    rig.connect(&c, |_| {})?;
+    for ms in [0, 2001] {
+        assert!(c
+            .call("long_press", &json!({"x":180,"y":300,"ms":ms}))
+            .is_err());
+    }
+    assert_eq!(rig.count("click"), 0);
+    for ms in [1, 99, 100, 2000] {
+        let data = c.call("long_press", &json!({"x":180,"y":300,"ms":ms}))?;
+        assert_eq!(data["hold_ms"], ms);
+        assert_eq!(
+            rig.lines.lock().unwrap().last(),
+            Some(&format!("click left {ms}"))
+        );
+    }
     Ok(())
 }
 
@@ -685,6 +711,71 @@ fn drag_coalesces_a_blocked_burst_and_never_converts_a_cancelled_drag_to_click()
     g.update(Point::new(120., 300.), true);
     assert!(c.run_gesture(g).is_err());
     assert_eq!(rig.count("click"), 0);
+    Ok(())
+}
+
+#[test]
+fn phone_route_changes_revoke_estimates_even_when_the_serial_link_survives() -> Result<()> {
+    let f = Fixture::new();
+    profile::save(
+        &f.dir(),
+        &MotionConfig {
+            calibrated: true,
+            ..Default::default()
+        },
+    )?;
+    let hub = crate::Hub::new(f.dir(), (430, 932));
+    hub.video.publish(430, 932, vec![127; 430 * 932 * 3]);
+    let c = &hub.control;
+    let reply = Arc::new(Mutex::new("ok route=ble ble=secured ble_disc_n=0"));
+    let output = Arc::new(AtomicU64::new(0));
+    let (board, sent) = (reply.clone(), output.clone());
+    c.connect_with(
+        || {
+            Ok(Client::new(move || {
+                let (board, sent) = (board.clone(), sent.clone());
+                Ok(Box::new(MockTransport::new(move |line| {
+                    if line == "status" {
+                        vec![board.lock().unwrap().to_string()]
+                    } else {
+                        sent.fetch_add(1, SeqCst);
+                        vec!["ok".to_owned()]
+                    }
+                })))
+            }))
+        },
+        430,
+        932,
+    )?;
+    c.allow_mcp_estimates(true)?;
+    c.call("status", &json!({}))?;
+    assert!(c.mcp_estimates_allowed());
+    *reply.lock().unwrap() = "ok route=none ble=advertising ble_disc_n=1";
+    c.call("status", &json!({}))?;
+    assert!(!c.mcp_estimates_allowed());
+    assert!(c.allow_mcp_estimates(true).is_err());
+    *reply.lock().unwrap() = "ok route=ble ble=secured ble_disc_n=1";
+    c.call("status", &json!({}))?;
+    assert!(!c.mcp_estimates_allowed());
+    c.allow_mcp_estimates(true)?;
+    // The phone reconnects entirely between two normal status polls.
+    *reply.lock().unwrap() = "ok route=ble ble=secured ble_disc_n=2";
+    assert!(c
+        .tap_observed(
+            c.input_epoch(),
+            (120., 300.),
+            hub.size(),
+            hub.video.clone(),
+            hub.video.latest()?,
+            true
+        )
+        .is_err());
+    assert!(!c.mcp_estimates_allowed());
+    assert_eq!(output.load(SeqCst), 0);
+    c.allow_mcp_estimates(true)?;
+    *reply.lock().unwrap() = "ok route=usb ble=secured ble_disc_n=2";
+    c.call("status", &json!({}))?;
+    assert!(!c.mcp_estimates_allowed());
     Ok(())
 }
 

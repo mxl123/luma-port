@@ -121,9 +121,23 @@ impl Desktop {
         if self.task.is_some() {
             return;
         }
+        let change = SizeChange {
+            size,
+            source: self.hub.size(),
+            stream: self.hub.video.preview().0.map(|f| f.epoch),
+            retries: 0,
+            ready: Instant::now(),
+        };
+        self.start_size_change(change, automatic);
+    }
+
+    pub(super) fn start_size_change(&mut self, change: SizeChange, automatic: bool) {
         self.auto_cal_attempt = None;
         self.auto_cal_note = None;
         let hub = self.hub.clone();
+        self.size_change = Some(change);
+        let size = change.size;
+        let epoch = hub.control.input_epoch();
         let connected = self.device.is_some();
         let label = if automatic {
             Task::AutoSize
@@ -131,7 +145,11 @@ impl Desktop {
             Task::Size
         };
         self.job(label, move || {
-            let val = hub.control.set_screen_size(size.0, size.1)?;
+            let val = hub.control.set_screen_size_if(size.0, size.1, || {
+                change.current(&hub)
+                    && hub.size() == change.source
+                    && (change.stream.is_some() || hub.control.input_epoch() == epoch)
+            })?;
             if connected {
                 Ok(Outcome::Connected(val, size))
             } else if automatic {

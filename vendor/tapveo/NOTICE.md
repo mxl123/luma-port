@@ -23,4 +23,5 @@ The XIAO ESP32-S3 firmware comes from a separate [v0.4.1 release](https://github
 - Added a desktop pointer path that can start positioning on mouse-down, stream drag positions, and release the mouse on cancellation. Added progress callbacks for acknowledged chunks of escaped ASCII input.
 - Added session-bound frame sources, an early settle check for two consistent, fresh, high-confidence detections, and a recent-confirmation policy for repeated targets. Kept the slower recovery path for ambiguous detections.
 - Added an opt-in, calibrated two-axis move for compatible gains, bounded report lengths and interior targets. Kept separate axis moves for edges, uncertainty or non-beneficial combinations. Added simulated motion and timing tests.
+- Desktop long presses preserve the firmware's 1–2000 ms duration range. Button release failures retain their original error and are marked for the desktop to pause input and invalidate the connection.
 - The firmware image and the device command set are unchanged.

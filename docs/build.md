@@ -6,6 +6,8 @@
 
 推送到 `main` 会触发 [Build LumaPort](https://github.com/mxl123/luma-port/actions/workflows/build.yml)，也可以在该页面选择 **Run workflow** 手动构建。打开成功的运行，在 **Artifacts** 中按设备选择 ZIP。
 
+手动构建默认只生成测试包，即使从标签启动也是如此。要发布需勾选 `publish_release`。目标标签已存在时，必须指向本次构建提交。要替换已有 Release 的附件，手动构建时还需勾选 `overwrite_assets`。推送新的 `v*` 标签仍会触发发布，但不会自动覆盖已有附件。
+
 | 设备 | 文件名后缀 |
 | --- | --- |
 | Apple 芯片 Mac（M 系列） | `macOS-Apple-Silicon-arm64.zip` |

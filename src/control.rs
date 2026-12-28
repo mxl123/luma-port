@@ -58,6 +58,15 @@ struct Session {
     actions: Actions,
     guard: Arc<Guard>,
     last_pointer: Option<Instant>,
+    route: Option<HidRoute>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HidRoute {
+    Usb,
+    // Older firmware has no counter. A changed counter also catches a
+    // disconnect and reconnect that both happened between desktop polls.
+    Ble(Option<u64>),
 }
 
 #[derive(Default)]
@@ -177,13 +186,9 @@ impl Control {
         }
         let state = self.try_lock()?;
         let epoch = self.input_epoch();
-        let m = &state
-            .session
-            .as_ref()
-            .context("请先连接控制板")?
-            .actions
-            .motion()
-            .cfg;
+        let session = state.session.as_ref().context("请先连接控制板")?;
+        ensure!(session.route.is_some(), "请先连接手机与控制板");
+        let m = &session.actions.motion().cfg;
         ensure!(m.calibrated, "请先校准指针");
         let (image, _, _, stream) = (self.latest)()?;
         ensure!(
@@ -221,15 +226,36 @@ impl Control {
         self.link_loss.swap(false, SeqCst)
     }
 
+    fn refresh_status(&self, state: &mut State) -> Result<Value> {
+        let session = state
+            .session
+            .as_mut()
+            .context("未连接 ESP32，请先在应用中连接控制板")?;
+        let previous = session.route;
+        let result = session.status(self.paused(), state.fast);
+        if previous != session.route {
+            self.interrupt();
+            session.reset_pointer(state.fast);
+        }
+        self.checked(state, result)
+    }
+
     // Never allow a future input to silently reopen a port that disappeared.
     // A new physical connection needs fresh target, calibration and route checks.
     fn checked<T>(&self, state: &mut State, result: Result<T>) -> Result<T> {
-        if result.as_ref().is_err_and(|e| {
-            matches!(
-                e.downcast_ref::<LinkError>(),
+        let Err(error) = &result else { return result };
+        let release_failed = error.is::<iphone_mcp_action::ReleaseFailed>();
+        if release_failed {
+            // A new connection cannot confirm button-up on the old one.
+            // Keep the operator hold latched through automatic reconnection.
+            self.set_paused(true);
+        }
+        if release_failed
+            || matches!(
+                error.downcast_ref::<LinkError>(),
                 Some(LinkError::NotConnected(_) | LinkError::Io { .. } | LinkError::Timeout(..))
             )
-        }) {
+        {
             state.session = None;
             self.interrupt();
             self.link_loss.store(true, SeqCst);
@@ -250,25 +276,37 @@ impl Control {
     }
 
     pub fn set_screen_size(&self, width: u32, height: u32) -> Result<Value> {
+        self.set_screen_size_if(width, height, || true)
+    }
+
+    pub fn set_screen_size_if(
+        &self,
+        width: u32,
+        height: u32,
+        current: impl Fn() -> bool,
+    ) -> Result<Value> {
         let mut state = self.try_lock()?;
+        ensure!(current(), "size target changed");
         let (config, motion) = profile::load(&self.dir, width, height)?;
         let calibrated = motion.calibrated;
         let fast = state.fast;
         // Complete all fallible work before publishing new coordinate geometry.
         // A concurrent input admitted on the old size must not run on the new one.
-        let mut status = if let Some(session) = &mut state.session {
-            let status = session.status(self.paused(), fast);
-            let status = self.checked(&mut state, status)?;
+        let mut status = if state.session.is_some() {
+            let status = self.refresh_status(&mut state)?;
             let session = state.session.as_mut().expect("successful status");
             if session.actions.motion().cfg.calibrated {
                 profile::save(&self.dir, &session.actions.motion().cfg)?;
             }
-            session.actions.replace_motion_profile(config, motion, fast);
-            session.last_pointer = None;
             status
         } else {
             json!({"connected": false, "paused":self.paused(), "fast":fast})
         };
+        ensure!(current(), "size target changed");
+        if let Some(session) = &mut state.session {
+            session.actions.replace_motion_profile(config, motion, fast);
+            session.last_pointer = None;
+        }
         *self.dimensions.write().unwrap() = (width, height);
         self.epoch.fetch_add(2, SeqCst);
         status["width"] = json!(width);
@@ -344,6 +382,7 @@ impl Control {
             actions,
             guard,
             last_pointer: None,
+            route: None,
         };
         let status = session.status(self.paused(), state.fast)?;
         *self.dimensions.write().unwrap() = (width, height);
@@ -363,12 +402,7 @@ impl Control {
         let mut state = self.try_lock()?;
         let fast = state.fast;
         if matches!(command, Command::Status {}) {
-            let status = state
-                .session
-                .as_mut()
-                .context("未连接 ESP32，请先在应用中连接控制板")?
-                .status(self.paused(), fast);
-            return self.checked(&mut state, status);
+            return self.refresh_status(&mut state);
         }
         let session = self.admit(&mut state, epoch, fast)?;
         let result = session.execute(command, fast, &self.dir);
@@ -410,6 +444,13 @@ impl Control {
             ensure!(
                 self.mcp_estimates_allowed(),
                 "请先在本机 MCP 面板允许本次投屏快速点击"
+            );
+            // Do not wait for the next periodic check before acting on an
+            // estimate. A status change revokes the grant and stale inputs.
+            self.refresh_status(&mut state)?;
+            ensure!(
+                self.mcp_estimates_allowed(),
+                "控制板连接已变化，请重新允许快速点击"
             );
             ensure!(
                 frame.at.elapsed() <= Duration::from_millis(1500),
@@ -518,6 +559,7 @@ impl Session {
     }
 
     fn status(&mut self, paused: bool, fast: bool) -> Result<Value> {
+        self.route = None;
         let reply = match self.actions.status() {
             Ok(reply) => reply,
             Err(e) => {
@@ -529,6 +571,18 @@ impl Session {
             matches!(reply.get("route"), Some("usb" | "ble" | "none")),
             "控制板返回的状态与 Tapveo 固件不匹配"
         );
+        self.route = match reply.route() {
+            "usb" => Some(HidRoute::Usb),
+            "ble" if matches!(reply.get("ble"), None | Some("secured")) => {
+                let count = reply
+                    .get("ble_disc_n")
+                    .map(str::parse)
+                    .transpose()
+                    .context("控制板返回的状态与 Tapveo 固件不匹配")?;
+                Some(HidRoute::Ble(count))
+            }
+            _ => None,
+        };
         let m = &self.actions.motion().cfg;
         let mut status = json!(reply.fields);
         status["endpoint"] = json!(self.actions.endpoint());
