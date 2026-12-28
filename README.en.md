@@ -57,7 +57,9 @@ Mirroring is video only. You can preview landscape video, but coordinate-based i
 
 In Controls (操控), double-click the scroll speed slider to reset it to 100%. Enable Pointer Guides (指针辅助) to see phone coordinates. Keyboard (键盘输入) reveals the key controls. Copy Frame (复制画面) sends the original frame of the approved session to the system clipboard.
 
-> **Still unable to connect after entering the PIN?** Click Compatibility Mode (兼容投屏) on the computer and select **LumaPort Link** on the iPhone. This allows devices on the same network to start mirroring without a PIN. Check the preview before clicking Confirm Session (确认本次投屏). MCP screenshots and input stay blocked until you approve each new session. Restarting the app restores PIN mode. [Troubleshoot mirroring](docs/receiver.md)
+> **Still unable to connect after entering the PIN?** Click Compatibility Mode (兼容投屏) on the computer and select **LumaPort Link** on the iPhone. This allows devices on the same network to start mirroring without a PIN. Check the preview before clicking Confirm Session (确认本次投屏). MCP screenshots and input stay blocked until you approve each new phone session. Approval can survive desktop restarts while that same stream remains active. [Troubleshoot mirroring](docs/receiver.md)
+
+**Closing the window keeps an active mirror running.** A separate receiver holds the AirPlay connection and decodes frames while the desktop is closed. Open the app again to resume. Click Stop Receiving (停止接收) or stop mirroring on the phone before handling private content. You can also run the desktop executable with `--stop-receiver`. The idle receiver exits when no desktop or active mirror remains.
 
 ## Connect an AI client
 
@@ -114,7 +116,7 @@ These measurements cover consecutive taps on one device with LumaPort 0.1.1 over
 ## Access and privacy
 
 - **Treat the full MCP URL as a credential.** Any local program with the URL can read the mirrored screen. Once the board is connected, it can also send input. Keep secrets out of shared configurations, logs and screenshots. AI clients may send images to their model providers.
-- Pause Control (暂停操控) blocks new input from all clients. Commands already sent to the firmware may finish. Screenshots remain available while paused, so stop mirroring before handling sensitive information. Closing the window stops the local server.
+- Pause Control (暂停操控) blocks new input from all clients. Commands already sent to the firmware may finish. Screenshots remain available while paused. Closing the window shuts down MCP and board control. Reconnect the board and reauthorize fast taps when needed.
 - The app stores the MCP secret, pairing PIN and board connection key in `.config/lumaport/settings.json` under your home directory without additional encryption. Wi-Fi commands travel in plaintext after authentication. Use trusted networks and control only devices you have permission to operate.
 
 ## Run from source

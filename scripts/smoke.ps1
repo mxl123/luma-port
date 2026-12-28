@@ -1,11 +1,49 @@
 # PowerShell 7. Run the packaged Windows app without opening a board or reading the phone screen.
-param([Parameter(Mandatory=$true)][string]$Exe, [switch]$CheckWindow)
+param([Parameter(Mandatory=$true)][string]$Exe, [switch]$CheckWindow, [switch]$CheckRestart)
 $ErrorActionPreference = 'Stop'
 $binary = (Resolve-Path -LiteralPath $Exe).Path
-if (Get-Process -Name LumaPort -ErrorAction SilentlyContinue) {
-    throw "Close the existing LumaPort window before running this test."
+if ((Get-Process -Name LumaPort,LumaPort-Receiver -ErrorAction SilentlyContinue) -or
+    (Get-NetTCPConnection -LocalPort 47100 -State Listen -ErrorAction SilentlyContinue)) {
+    throw "An existing desktop, receiver or AirPlay listener is active. Skipping the smoke test."
 }
 $config = Join-Path $HOME '.config/lumaport/settings.json'
+$endpoint = Join-Path $HOME '.config/lumaport/receiver.json'
+# A visible input-method window can be picked as Process.MainWindowHandle.
+# Only address the titled, visible desktop window in the process we started.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LumaPortDesktop {
+    delegate bool EnumCallback(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumCallback callback, IntPtr data);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    static extern int GetWindowTextW(IntPtr hwnd, StringBuilder title, int capacity);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr w, IntPtr l);
+
+    public static IntPtr Find(uint pid) {
+        IntPtr result = IntPtr.Zero;
+        EnumWindows((hwnd, _) => {
+            GetWindowThreadProcessId(hwnd, out uint owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            var title = new StringBuilder(128);
+            GetWindowTextW(hwnd, title, title.Capacity);
+            if (title.ToString() != "LumaPort · 映控") return true;
+            result = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
+
+    public static bool Close(uint pid) {
+        var hwnd = Find(pid);
+        return hwnd != IntPtr.Zero && PostMessageW(hwnd, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+    }
+}
+'@
 $process = Start-Process -FilePath $binary -WindowStyle Normal -PassThru
 $http = [Net.Http.HttpClient]::new()
 $http.Timeout = [TimeSpan]::FromSeconds(3)
@@ -28,14 +66,24 @@ try {
     do {
         Start-Sleep -Milliseconds 250
         if ($process.HasExited) { throw "Startup exited with $($process.ExitCode)" }
-        if (Test-Path $config) {
-            $settings = Get-Content -Raw -LiteralPath $config | ConvertFrom-Json
-            $listening = Get-NetTCPConnection -OwningProcess $process.Id -State Listen -ErrorAction SilentlyContinue
-            $mcp = $listening | Where-Object { $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq $settings.port }
-            $air = $listening | Where-Object { $_.LocalPort -eq 47100 }
+        if (!(Test-Path -LiteralPath $config) -or !(Test-Path -LiteralPath $endpoint)) { continue }
+        try {
+            $settings = Get-Content -Raw -LiteralPath $config | ConvertFrom-Json | Select-Object port,mcp_key
+            $bridge = Get-Content -Raw -LiteralPath $endpoint | ConvertFrom-Json | Select-Object pid,port
+        } catch {
+            throw 'Could not read LumaPort settings or receiver endpoint'
         }
-    } until (($mcp -and $air) -or [DateTime]::UtcNow -ge $deadline)
-    if (!$mcp -or !$air) { throw "Expected MCP and AirPlay listeners were not found" }
+        if ($bridge.pid -eq $process.Id) { throw 'Receiver and desktop must run in separate processes' }
+        $receiver = Get-Process -Id $bridge.pid -ErrorAction SilentlyContinue
+        if ($receiver.ProcessName -ne 'LumaPort-Receiver') { continue }
+        $listening = Get-NetTCPConnection -OwningProcess $process.Id,$receiver.Id -State Listen -ErrorAction SilentlyContinue
+        $mcp = $listening | Where-Object { $_.OwningProcess -eq $process.Id -and $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq $settings.port }
+        $air = $listening | Where-Object { $_.OwningProcess -eq $receiver.Id -and $_.LocalPort -eq 47100 }
+        $ipc = $listening | Where-Object { $_.OwningProcess -eq $receiver.Id -and $_.LocalAddress -eq '127.0.0.1' -and $_.LocalPort -eq $bridge.port }
+    } until (($mcp -and $air -and $ipc) -or [DateTime]::UtcNow -ge $deadline)
+    if (!$mcp -or !$air -or !$ipc) { throw 'Expected desktop MCP, receiver AirPlay and loopback listeners were not found' }
+    # Keep the process handle for exit-code checks even if the receiver exits first.
+    $null = $receiver.Handle
     $uri = "http://127.0.0.1:$($settings.port)/mcp/$($settings.mcp_key)"
     $init = Invoke-LumaPortRpc initialize @{protocolVersion='2025-06-18';capabilities=@{};clientInfo=@{name='desktop-test';version='1'}}
     if ($init.serverInfo.name -ne 'lumaport') { throw 'Unexpected server name' }
@@ -102,18 +150,39 @@ public static class LumaPortWindowTest {
     }
 }
 '@
-        $process.Refresh()
-        [LumaPortWindowTest]::Check($process.MainWindowHandle)
+        [LumaPortWindowTest]::Check([LumaPortDesktop]::Find($process.Id))
+    }
+    if ($CheckRestart) {
+        # No phone is streaming in this test. Reopen within the idle grace period.
+        $first = $process.Id
+        if (![LumaPortDesktop]::Close($first) -or !$process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
+            throw 'First desktop could not close cleanly'
+        }
+        $process = Start-Process -FilePath $binary -WindowStyle Normal -PassThru
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            Start-Sleep -Milliseconds 100
+            if ($process.HasExited -or $receiver.HasExited) { throw 'Desktop or original receiver exited during restart' }
+            $link = Get-NetTCPConnection -State Established -OwningProcess $process.Id -RemoteAddress '127.0.0.1' -RemotePort $bridge.port -ErrorAction SilentlyContinue
+            $window = [LumaPortDesktop]::Find($process.Id)
+        } until (($link -and $window -ne [IntPtr]::Zero) -or [DateTime]::UtcNow -ge $deadline)
+        if (!$link -or $window -eq [IntPtr]::Zero -or $first -eq $process.Id) {
+            throw 'New desktop did not connect to the original receiver'
+        }
+        $again = Invoke-LumaPortRpc initialize @{protocolVersion='2025-06-18';capabilities=@{};clientInfo=@{name='restart-test';version='1'}}
+        if ($again.serverInfo.name -ne 'lumaport') { throw 'MCP did not restart' }
+        Write-Output "Desktop restarted ($first to $($process.Id)) with the same receiver ($($receiver.Id))"
     }
     $process.Refresh()
-    Write-Output "MCP ready with $($tools.Count) tools, AirPlay listening, working set $([Math]::Round($process.WorkingSet64/1MB,1)) MiB"
+    Write-Output "MCP ready with $($tools.Count) tools, separate AirPlay receiver listening, desktop working set $([Math]::Round($process.WorkingSet64/1MB,1)) MiB"
 } finally {
     $http.Dispose()
     if (!$process.HasExited) {
-        $process.Refresh()
-        if (!$process.CloseMainWindow()) { throw 'Cannot send the close request to the test window' }
+        if (![LumaPortDesktop]::Close($process.Id)) { throw 'Cannot send the close request to the test window' }
         if (!$process.WaitForExit(10000)) { throw 'Application did not exit after closing the window' }
     }
 }
 if ($process.ExitCode -ne 0) { throw "Non-zero exit $($process.ExitCode)" }
+if (!$receiver.WaitForExit(15000)) { throw 'Idle receiver did not exit after the desktop closed' }
+if ($receiver.ExitCode -ne 0 -or (Test-Path -LiteralPath $endpoint)) { throw 'Receiver shutdown was incomplete' }
 Write-Output 'Clean shutdown'

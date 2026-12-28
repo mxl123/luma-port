@@ -17,6 +17,7 @@ eframe = { version = "0.33", default-features = false, features = ["glow", "defa
 turbojpeg = { version = "1.6", default-features = false, features = ["cmake"] }
 yuv = "0.8.23"
 fast_image_resize = "6"
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 openh264 = "0.9"
 rand = "0.9"
@@ -27,8 +28,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = { version = "4.7", default-features = false }
 sha2 = "0.10"
+socket2 = "0.6"
 shairplay = { path = "vendor/shairplay", features = ["video"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
 espflash = { version = "=4.7.0", default-features = false, features = ["serialport"] }
 iphone-mcp-link = { path = "vendor/tapveo/crates/iphone-mcp-link" }
 iphone-mcp-motion = { path = "vendor/tapveo/crates/iphone-mcp-motion" }

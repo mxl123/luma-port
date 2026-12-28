@@ -1,6 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 mod board;
+mod bridge;
 mod control;
 #[cfg(test)]
 mod integration;
@@ -57,6 +58,9 @@ impl Hub {
 }
 
 fn main() -> eframe::Result {
+    if let Some(code) = bridge::command() {
+        std::process::exit(code);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()

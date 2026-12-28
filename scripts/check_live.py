@@ -88,6 +88,8 @@ def check(settings, seconds):
                     paused=paused, connected=status["connected"], polls=len(rtt),
                     connected_polls=len(samples), distinct_frames=len(unique),
                     sessions=len({e for e, _ in unique}),
+                    stream_epoch=int(status["epoch"]) if status["connected"] else None,
+                    latest_seq=int(status["seq"]) if status["connected"] else None,
                     status_rpc_ms=percentiles(rtt),
                     sampled_age_ms=percentiles([int(s["age_ms"]) for s in samples]),
                     sampled_decode_ms=percentiles([float(s["decode_ms"]) for s in unique.values()]),

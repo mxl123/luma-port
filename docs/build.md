@@ -70,14 +70,14 @@ python scripts/package.py windows --target (Join-Path target $target)
 $bundle = Get-ChildItem -Path dist -Filter 'LumaPort-*-Windows-x64.zip' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $unpacked = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
 Expand-Archive -LiteralPath $bundle.FullName -DestinationPath $unpacked
-pwsh -File scripts/smoke.ps1 -Exe (Join-Path $unpacked LumaPort.exe) -CheckWindow
+pwsh -File scripts/smoke.ps1 -Exe (Join-Path $unpacked LumaPort.exe) -CheckWindow -CheckRestart
 ```
 
 MSVC 分发包静态链接编译器运行库。以上命令在独立 PowerShell 会话执行，显式指定目标以隔离宿主构建工具。若设置了自定义 Cargo 输出路径，请将 `Join-Path target` 中的 `target` 换为该路径。使用 GNU 时，令 `$target` 为 `x86_64-pc-windows-gnu`，跳过 MSVC 环境变量，在清单命令末尾加上 `--mingw <MINGW64安装目录>`。
 
 打包脚本读取 PE 文件的直接导入表，若需要单独安装的 VC 或 MinGW 运行库会拒绝打包。还需在没有开发环境的 Windows 上验证动态加载的媒体与图形组件。
 
-冒烟测试会尝试在本机启动打包后的程序、确认 MCP 和接收器监听、列出工具并正常退出。请先关闭其他 LumaPort 实例及占用 47100 的旧接收器。启动测试会使用当前用户的配置。建议使用独立测试账户，结束后可移除这次解压的临时目录。
+冒烟测试会启动打包后的程序，确认桌面进程提供 MCP、独立接收进程监听 AirPlay 和本机通信端口，列出工具并关闭窗口，最后检查空闲接收进程自动退出。加上 `-CheckRestart` 会在空闲退出前重新打开窗口，检查新桌面能接回同一个接收进程并恢复 MCP。若已有 LumaPort 桌面或接收进程运行，或 TCP 47100 已被占用，脚本会在启动前停止。测试期间请勿发起投屏。启动测试会使用当前用户的配置。建议使用独立测试账户，结束后可移除这次解压的临时目录。真机已在投屏时按[重启桌面时保留投屏](receiver.md#重启桌面时保留投屏)复测。
 
 ## macOS 分架构打包
 

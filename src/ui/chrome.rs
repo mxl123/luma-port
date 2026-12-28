@@ -153,10 +153,18 @@ impl Desktop {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if self.stop.is_some()
                 && toolbar_button(ui, "停止接收", 96., Icon::Stop)
-                    .on_hover_text("断开投屏并停止在局域网中广播")
+                    .on_hover_text("断开投屏并停止在局域网中广播。关闭窗口后仍保留当前投屏。")
                     .clicked()
             {
                 self.stop_air(false);
+            }
+            if live && ui.available_width() > 165. {
+                ui.label(
+                    RichText::new("关闭窗口后继续投屏")
+                        .size(12.)
+                        .color(c.secondary),
+                )
+                .on_hover_text("重新打开可继续查看。要断开投屏，请点「停止接收」。");
             }
         });
     }

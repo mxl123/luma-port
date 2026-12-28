@@ -12,6 +12,8 @@ LumaPort 自有代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。�
 
 LumaPort 使用随仓库本地修改并打包在 `vendor/shairplay` 中的 [shairplay 0.13.0](https://crates.io/crates/shairplay/0.13.0) 接收视频（补充了旧版屏幕镜像 `POST /pair-setup-pin` 配对码认证、设备型号上报及自适应显示分辨率配置，0.2.0 将可选的型号绑定到对应视频连接并保留原有回调）。上游声明为 `LGPL-3.0-or-later`，仓库附有 [LGPL 第 3 版原文](licenses/LGPL-3.0.txt)和 [GPL 第 3 版原文](LICENSE)。
 
+为避免重编译桌面程序期间静止画面导致断流，本地还调整了[视频流读取超时](vendor/shairplay/src/raop/video_stream.rs)。收到首个完整视频数据包后，等待下一包首字节的上限为 10 分钟。首个视频数据包到达前的读取、未收完的包头及负载仍各有 30 秒超时。对端关闭连接或发生读取错误时立即结束。
+
 上游在[视频组件来源说明](https://github.com/metaneutrons/shairplay-rust/blob/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2/docs/fairplay-provenance.md)中记录了早期版本与 GPL-3.0 项目 playfair 的关系，并说明重写后的实现仍存在来源方面的不确定性。此版本的 [Cargo 功能定义](https://github.com/metaneutrons/shairplay-rust/blob/6a5aa82fb9dad8a5c5e4b5a1277e676c0283f8b2/Cargo.toml)中，LumaPort 使用的 `video` 会启用 `fairplay`。即使关闭默认功能，保留 `video` 也会引入它。
 
 Windows 和 macOS 分别优先使用系统的 Media Foundation 与 VideoToolbox。两个平台的备用解码器使用 [openh264-rs](https://github.com/ralfbiedert/openh264-rs) 和 [Cisco OpenH264](https://github.com/cisco/openh264)。`openh264` 与 `openh264-sys2` 0.9.10 均声明为 BSD-2-Clause，后者随源码附有 Cisco 的 `upstream/LICENSE`。

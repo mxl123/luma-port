@@ -7,7 +7,7 @@ mod illustration;
 mod input;
 mod jobs;
 #[cfg(target_os = "macos")]
-mod mac_activity;
+pub(crate) mod mac_activity;
 mod motion;
 use jobs::Task;
 mod panel;
@@ -55,6 +55,7 @@ enum Outcome {
 }
 enum Msg {
     Air(receiver::Event),
+    Attached(bool),
     AdaptiveTier(receiver::QualityTier),
     Stopped(Option<String>),
     Server(Result<u16>),
@@ -370,59 +371,45 @@ impl Desktop {
         self.receiver_error = None;
         self.hub.control.interrupt();
         self.suggested = None;
-        self.hub.video.reset(self.compatibility);
+        self.hub.video.reset(true);
         self.pin_visible = false;
         self.detected_model = None;
         self.auto_sized_epoch = None;
         self.auto_cal_attempt = None;
         self.auto_cal_note = None;
-        let name = if self.compatibility {
-            "LumaPort Link"
-        } else {
-            "LumaPort"
-        };
+        self.manual_size_override = false;
         let (stop, rx) = tokio::sync::oneshot::channel();
         self.stop = Some(stop);
-        let (tx, out, tier_tx, video, pin, display, ctx) = (
-            self.tx.clone(),
-            self.tx.clone(),
-            self.tx.clone(),
-            self.hub.video.clone(),
-            (!self.compatibility).then(|| self.prefs.pin.clone()),
-            self.display.clone(),
-            ctx.clone(),
-        );
-        let clear = video.clone();
-        let ctrl = self.hub.control.clone();
-        let adaptive = display.clone();
+        let tx = self.tx.clone();
+        let out = tx.clone();
+        let pin = (!self.compatibility).then(|| self.prefs.pin.clone());
+        let display = self.display.clone();
+        let hub = self.hub.clone();
         let state_changed = ctx.clone();
         let stopped = ctx.clone();
         tokio::spawn(async move {
-            let result = receiver::run(
-                name.into(),
+            use crate::bridge::Update;
+            let result = crate::bridge::attach(
+                hub.clone(),
                 pin,
                 display,
-                move |w, h, rgb, bytes, decode| {
-                    if let Some((health, active)) =
-                        video.publish_with_bytes(w, h, rgb, bytes, decode)
-                    {
-                        if let Some(next_tier) = adaptive.observe_network(health, active) {
-                            let _ = tier_tx.send(Msg::AdaptiveTier(next_tier));
-                        }
+                move |update| {
+                    let message = match update {
+                        Update::Status(e) => Some(Msg::Air(e)),
+                        Update::Attached { compatibility } => Some(Msg::Attached(compatibility)),
+                        Update::Tier(tier) => Some(Msg::AdaptiveTier(tier)),
+                        Update::Frame => None,
+                    };
+                    if let Some(message) = message {
+                        let _ = out.send(message);
                     }
-                    ctx.request_repaint();
-                },
-                move |e| {
-                    if e == receiver::Event::Disconnected {
-                        ctrl.interrupt();
-                        clear.clear();
-                    }
-                    let _ = out.send(Msg::Air(e));
                     state_changed.request_repaint();
                 },
                 rx,
             )
             .await;
+            hub.control.interrupt();
+            hub.video.stop();
             let _ = tx.send(Msg::Stopped(result.err().map(|e| format!("{e:#}"))));
             stopped.request_repaint();
         });
@@ -508,6 +495,11 @@ impl Desktop {
                     }
                 }
                 Msg::Server(s) => self.server = Some(s),
+                Msg::Attached(compatibility) => {
+                    if !self.stopping {
+                        self.compatibility = compatibility;
+                    }
+                }
                 Msg::AdaptiveTier(tier) => {
                     self.toast(format!(
                         "已根据网络状况调整默认画质为「{}」（下次重连生效）",
@@ -522,7 +514,7 @@ impl Desktop {
                     self.typing.clear();
                     self.air = "已停止".into();
                     self.receiver_error = err;
-                    if std::mem::take(&mut self.restart_air) {
+                    if std::mem::take(&mut self.restart_air) && self.receiver_error.is_none() {
                         self.start_air(&self.ctx.clone());
                     }
                 }
@@ -555,7 +547,7 @@ impl Desktop {
                     receiver::Event::Connected => {
                         self.receiver_error = None;
                         self.pin_visible = false;
-                        self.air = if self.compatibility {
+                        self.air = if self.compatibility && !self.hub.video.input_allowed() {
                             "待确认"
                         } else {
                             "正在投屏"
@@ -682,7 +674,9 @@ impl eframe::App for Desktop {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_pointer();
         self.hub.control.set_paused(true);
-        self.stop_air(false);
+        // Drop the subscription, leaving the phone's AirPlay socket alone.
+        self.stop.take();
+        self.hub.video.stop();
         let _ = self.hub.control.disconnect();
     }
 }
@@ -744,7 +738,10 @@ impl Desktop {
         } else {
             320
         }));
-        if ctx.input(|i| i.viewport().close_requested())
+        if ctx.input(|i| i.viewport().close_requested()) && self.stopping {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.toast("正在停止接收");
+        } else if ctx.input(|i| i.viewport().close_requested())
             && matches!(self.task, Some(Task::Flash | Task::Configure))
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);

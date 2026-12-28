@@ -6,10 +6,10 @@ use objc2::{
 };
 use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 
-pub(super) struct MirrorActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+pub(crate) struct MirrorActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 
 impl MirrorActivity {
-    pub(super) fn begin() -> Self {
+    pub(crate) fn begin() -> Self {
         Self(
             NSProcessInfo::processInfo().beginActivityWithOptions_reason(
                 NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,

@@ -1,5 +1,5 @@
-//! AirPlay screen mirroring. The socket tasks and the H.264 decoder live outside
-//! the MCP runtime. No video window, local video socket or JPEG re-encode.
+//! AirPlay screen mirroring. The receiver process owns the connection and
+//! H.264 decoder across desktop restarts. Only decoded pixels go to the UI.
 
 use crate::video::NetworkHealth;
 use anyhow::{ensure, Context, Result};
@@ -35,7 +35,7 @@ impl QualityMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum QualityTier {
     /// 1920x1920 @ 60fps: portrait iPhones stream at ~886x1920, landscape at 1920x886.
     High,
@@ -119,6 +119,15 @@ impl AdaptiveDisplay {
 
     pub fn tier(&self) -> QualityTier {
         self.state.lock().unwrap().tier
+    }
+
+    pub fn sync_tier(&self, mode: QualityMode, tier: QualityTier) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.mode != mode || state.tier == tier {
+            return false;
+        }
+        state.tier = tier;
+        true
     }
 
     pub fn set_mode(&self, mode: QualityMode) {
@@ -273,7 +282,7 @@ impl VideoDecoder {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Ready,
     PinPrompt,
@@ -286,11 +295,19 @@ pub enum Event {
 }
 
 // Diagnostics accept only fixed messages. Never pass addresses, pairing
-// codes, request/packet contents or errors from the sender to stderr.
+// codes, request/packet contents or errors from the sender to the log.
 fn diagnostic(stage: &'static str) {
     use std::io::Write;
     if std::env::var("LUMAPORT_DIAGNOSTICS").as_deref() == Ok("1") {
-        let _ = writeln!(std::io::stderr().lock(), "[airplay] {stage}");
+        if let Ok(dir) = crate::settings::Settings::dir() {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("receiver.log"))
+            {
+                let _ = writeln!(file, "[airplay] {stage}");
+            }
+        }
     }
 }
 

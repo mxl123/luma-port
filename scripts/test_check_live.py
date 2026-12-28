@@ -70,6 +70,7 @@ class LiveCheck(unittest.TestCase):
         result = check_live.check(self.settings, 0)
         self.assertEqual(self.calls, ["screen_info", "safety_status", "stream_status"])
         self.assertEqual((result["tools"], result["distinct_frames"]), (18, 1))
+        self.assertEqual((result["stream_epoch"], result["latest_seq"]), (3, 57))
         self.assertTrue(result["paused"])
         self.assertEqual(result["sampled_decode_ms"]["p95"], 1.3)
         self.assertNotIn(self.key, json.dumps(result))
@@ -78,6 +79,8 @@ class LiveCheck(unittest.TestCase):
         self.mode = "offline"
         result = check_live.check(self.settings, 0)
         self.assertEqual(result["sessions"], 0)
+        self.assertIsNone(result["stream_epoch"])
+        self.assertIsNone(result["latest_seq"])
         self.assertIsNone(result["sampled_decode_ms"])
 
     def test_unexpected_tools_and_error_do_not_echo_response(self):

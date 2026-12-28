@@ -132,8 +132,12 @@ impl Desktop {
             .scope_builder(bar("header", content), |ui| self.stage_header(ui, live))
             .inner;
         let writing = matches!(self.task, Some(Task::Flash | Task::Configure));
-        if window::titlebar(ui, header, actions, writing) {
-            self.toast("正在写入控制板，请等待完成后再关闭");
+        if window::titlebar(ui, header, actions, writing || self.stopping) {
+            self.toast(if self.stopping {
+                "正在停止接收"
+            } else {
+                "正在写入控制板，请等待完成后再关闭"
+            });
         }
         let footer = Rect::from_min_max(
             pos2(area.left() + 20., body.bottom()),

@@ -33,7 +33,7 @@ use tokio::sync::watch;
 pub type Size = (u32, u32);
 type Packet = Option<Arc<Frame>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum NetworkHealth {
     #[default]
     Good,
@@ -102,6 +102,39 @@ pub struct Frame {
     alternate: OnceLock<(u32, Result<Shot, String>)>,
 }
 
+/// Capture time, sequence and network measurements belong to the receiver.
+/// An old, static AirPlay picture must not become fresh on desktop restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FrameInfo {
+    pub size: Size,
+    pub seq: u64,
+    pub epoch: u64,
+    time: SystemTime,
+    age: Duration,
+    fps: f32,
+    bitrate_mbps: f32,
+    health: NetworkHealth,
+    decode: Duration,
+    max_gap_ms: u32,
+}
+
+impl From<&Frame> for FrameInfo {
+    fn from(frame: &Frame) -> Self {
+        Self {
+            size: frame.rgb.dimensions(),
+            seq: frame.seq,
+            epoch: frame.epoch,
+            time: frame.time,
+            age: frame.at.elapsed(),
+            fps: frame.fps,
+            bitrate_mbps: frame.bitrate_mbps,
+            health: frame.health,
+            decode: frame.decode,
+            max_gap_ms: frame.max_gap_ms,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Shot {
     pub data: String,
@@ -164,6 +197,14 @@ impl Region {
 }
 
 impl Video {
+    pub fn for_receiver() -> Self {
+        let video = Self::new();
+        // Keep epochs stable across consumer restarts, distinct across
+        // receiver launches, and exactly representable by JSON clients.
+        video.clock.lock().unwrap().epoch = rand::random_range(1..(1u64 << 48));
+        video
+    }
+
     pub fn new() -> Self {
         Self {
             tx: watch::channel(None).0,
@@ -216,7 +257,55 @@ impl Video {
     }
 
     pub fn input_allowed(&self) -> bool {
-        !self.clock.lock().unwrap().waiting
+        let c = self.clock.lock().unwrap();
+        !c.stopped && !c.waiting
+    }
+
+    /// Initial policy comes from the live receiver, which may predate this UI.
+    /// A late handshake cannot undo an explicit stop.
+    pub fn attached(&self, compatibility: bool) {
+        let mut c = self.clock.lock().unwrap();
+        if !c.stopped {
+            self.reset_locked(&mut c, compatibility);
+        }
+    }
+
+    pub fn receive(&self, info: FrameInfo, pixels: Vec<u8>) -> Result<()> {
+        let (w, h) = info.size;
+        let rgb = RgbImage::from_raw(w, h, pixels).ok_or_else(|| anyhow!("invalid RGB frame"))?;
+        let now = Instant::now();
+        let age = info.age.max(info.time.elapsed().unwrap_or_default());
+        let at = now
+            .checked_sub(age)
+            .ok_or_else(|| anyhow!("invalid frame time"))?;
+        let mut c = self.clock.lock().unwrap();
+        if c.stopped {
+            return Ok(());
+        }
+        // Also covers a rotation and rotation back between client reads.
+        c.epoch = info.epoch;
+        c.seq = info.seq.max(c.seq + 1);
+        let frame = Arc::new(Frame {
+            rgb: Arc::new(rgb),
+            seq: c.seq,
+            epoch: c.epoch,
+            at,
+            time: info.time,
+            fps: info.fps,
+            bitrate_mbps: info.bitrate_mbps,
+            health: info.health,
+            decode: info.decode,
+            max_gap_ms: info.max_gap_ms,
+            mapping: OnceLock::new(),
+            common: OnceLock::new(),
+            alternate: OnceLock::new(),
+        });
+        if c.waiting {
+            c.preview = Some(frame);
+        } else {
+            self.tx.send_replace(Some(frame));
+        }
+        Ok(())
     }
 
     pub fn confirm(&self, epoch: u64) -> bool {

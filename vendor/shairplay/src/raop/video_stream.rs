@@ -6,8 +6,8 @@
 use std::time::Duration;
 
 use bytes::BytesMut;
-use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::TcpListener;
 use tracing::{debug, info, trace, warn};
 
 use crate::crypto::video_cipher::VideoCipher;
@@ -17,6 +17,9 @@ const VIDEO_HEADER_LEN: usize = 128;
 const MAX_VIDEO_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
 /// Drop a video connection whose peer stalls mid-read, freeing the task and port.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A static iPhone screen can go quiet while the desktop is being rebuilt.
+/// Give only the gap between packets this longer, still bounded deadline.
+const IDLE_TIMEOUT: Duration = Duration::from_mins(10);
 
 #[derive(Clone, Copy)]
 struct VideoHeader {
@@ -46,7 +49,11 @@ fn classify_packet(packet_type: u16, payload: &[u8]) -> PacketKind {
     }
 }
 
-async fn read_with_timeout(stream: &mut TcpStream, buffer: &mut [u8], part: &str) -> bool {
+async fn read_with_timeout(
+    stream: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+    part: &str,
+) -> bool {
     match tokio::time::timeout(READ_TIMEOUT, stream.read_exact(buffer)).await {
         Ok(Ok(_)) => true,
         Ok(Err(_)) => {
@@ -78,14 +85,31 @@ pub(crate) async fn run(
 }
 
 async fn process(
-    mut stream: TcpStream,
+    mut stream: impl AsyncRead + Unpin,
     mut cipher: VideoCipher,
     mut session: Box<dyn VideoSession>,
 ) {
     let mut header = [0u8; VIDEO_HEADER_LEN];
+    let mut playing = false;
 
     loop {
-        if !read_with_timeout(&mut stream, &mut header, "header").await {
+        // read() wakes on the first byte or EOF and can return a whole header
+        // in one syscall. A partial header immediately resumes the short limit.
+        let received = if playing {
+            match tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut header)).await {
+                Ok(Ok(n)) if n > 0 => n,
+                Ok(_) => break,
+                Err(_) => {
+                    debug!("Video stream idle timeout");
+                    break;
+                }
+            }
+        } else {
+            0
+        };
+        if received < VIDEO_HEADER_LEN
+            && !read_with_timeout(&mut stream, &mut header[received..], "header").await
+        {
             break;
         }
         let metadata = parse_header(&header);
@@ -106,6 +130,7 @@ async fn process(
         }
         let kind = classify_packet(metadata.packet_type, &payload);
         if matches!(kind, PacketKind::Payload) {
+            playing = true;
             cipher.decrypt(&mut payload);
         }
 
@@ -127,6 +152,76 @@ async fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+    use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+    use tokio::time::{Instant, sleep, timeout};
+
+    struct Sink(UnboundedSender<Option<PacketKind>>);
+
+    impl VideoSession for Sink {
+        fn on_video(&mut self, packet: VideoPacket) {
+            self.0.send(Some(packet.kind)).unwrap();
+        }
+
+        fn on_video_end(&mut self) {
+            self.0.send(None).unwrap();
+        }
+    }
+
+    fn playback() -> (DuplexStream, UnboundedReceiver<Option<PacketKind>>) {
+        let (client, server) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cipher = VideoCipher::new(&[0; 16], &[0; 16]);
+        tokio::spawn(process(server, cipher, Box::new(Sink(tx))));
+        (client, rx)
+    }
+
+    fn packet(kind: u8) -> [u8; VIDEO_HEADER_LEN + 2] {
+        let mut packet = [0; VIDEO_HEADER_LEN + 2];
+        packet[0] = 2;
+        packet[4] = kind;
+        packet
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn still_picture_resumes_after_two_minutes_and_eof_is_prompt() {
+        let (mut client, mut packets) = playback();
+        client.write_all(&packet(0)).await.unwrap();
+        assert_eq!(packets.recv().await.unwrap(), Some(PacketKind::Payload));
+        sleep(Duration::from_mins(2)).await;
+        client.write_all(&packet(0)).await.unwrap();
+        assert_eq!(packets.recv().await.unwrap(), Some(PacketKind::Payload));
+        drop(client);
+        assert_eq!(
+            timeout(Duration::from_secs(1), packets.recv())
+                .await
+                .unwrap(),
+            Some(None)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_idle_playback_gets_a_long_deadline() {
+        for (prefix, bytes, seconds) in [
+            (None, 0, 30),                       // no packets
+            (Some(1), 0, 30),                    // decoder configuration only
+            (Some(0), 0, 600),                   // idle after video
+            (Some(0), 64, 30),                   // partial header
+            (Some(0), VIDEO_HEADER_LEN + 1, 30), // partial payload
+        ] {
+            let (mut client, mut packets) = playback();
+            if let Some(kind) = prefix {
+                client.write_all(&packet(kind)).await.unwrap();
+                assert!(packets.recv().await.unwrap().is_some());
+            }
+            let started = Instant::now();
+            client.write_all(&packet(0)[..bytes]).await.unwrap();
+            let limit = Duration::from_secs(seconds);
+            let ended = timeout(limit + Duration::from_secs(1), packets.recv()).await;
+            assert_eq!(ended.unwrap(), Some(None));
+            assert!(started.elapsed() >= limit);
+        }
+    }
 
     #[test]
     fn parses_little_endian_header_fields() {
