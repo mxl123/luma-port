@@ -38,6 +38,7 @@ pub(super) struct Guard {
     admitted: AtomicU64,
     dragging: AtomicBool,
     verifying: AtomicBool,
+    composing: AtomicBool,
     stream: Mutex<Option<Stream>>,
     gesture: Mutex<Option<Arc<super::Gesture>>>,
     observation: Mutex<Option<Observation>>,
@@ -51,6 +52,7 @@ impl Guard {
             admitted: AtomicU64::new(0),
             dragging: AtomicBool::new(false),
             verifying: AtomicBool::new(false),
+            composing: AtomicBool::new(false),
             stream: Mutex::new(None),
             gesture: Mutex::new(None),
             observation: Mutex::new(None),
@@ -63,6 +65,10 @@ impl Guard {
 
     pub(super) fn verifying(&self, active: bool) {
         self.verifying.store(active, SeqCst);
+    }
+
+    pub(super) fn composing(&self, active: bool) {
+        self.composing.store(active, SeqCst);
     }
 
     pub(super) fn verification_frame(&self) -> Result<Frame> {
@@ -101,16 +107,33 @@ impl Guard {
             return Ok(());
         }
         let pressing = matches!(verb, Some("press" | "click"));
+        let composing = self.composing.load(SeqCst);
+        if composing {
+            // The link passes bare "move" for a cancellation poll while it
+            // waits for a type acknowledgement. A real move has arguments.
+            ensure!(
+                line == "move"
+                    || line.starts_with("type ")
+                    || matches!(line.as_bytes(), [b'k', b'e', b'y', b' ', b'1'..=b'9']),
+                "中文输入已中止"
+            );
+        }
         let verifying = self.verifying.load(SeqCst);
         if verifying {
             ensure!(matches!(verb, Some("move" | "pace")), "指针验证仅允许移动");
         }
         // The timed drag also calls this hook with "move" between segments.
         // Check the same stream throughout, including a rotate-and-return.
-        if pressing || self.dragging.load(SeqCst) || verifying {
+        if pressing || self.dragging.load(SeqCst) || verifying || composing {
             let stream = *self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
             if let Some(s) = stream {
                 let (frame, _) = self.read()?;
+                if composing {
+                    ensure!(
+                        frame.age() <= Duration::from_millis(1500),
+                        "中文输入已中断，请核对投屏"
+                    );
+                }
                 if pressing {
                     let max_age = Duration::from_millis(if s.visual { 800 } else { 1500 });
                     ensure!(frame.age() <= max_age, "投屏画面过期，已取消按下操作");

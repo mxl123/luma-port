@@ -675,6 +675,130 @@ fn interrupted_text_keeps_only_the_unconfirmed_suffix() {
 }
 
 #[test]
+fn interrupted_chinese_reports_characters_but_drains_confirmed_bytes() {
+    let mut app = desktop();
+    app.task = Some(Task::Type);
+    app.typing = "中文123".into();
+    app.typed.store("中文".len(), Ordering::Release);
+    app.tx
+        .send(Msg::Job(Err(anyhow::anyhow!(
+            "中文输入未看到候选，请切到全拼。已确认 2 个字符，请勿重复输入"
+        ))))
+        .unwrap();
+    app.poll();
+    assert_eq!(app.typing, "123");
+    let error = app.error.unwrap();
+    assert!(error.contains("2 / 5"), "{error}");
+    assert_eq!(error.matches("已确认").count(), 1);
+    assert!(error.contains("请切到全拼"), "{error}");
+    assert!(!error.contains("123"));
+}
+
+#[test]
+fn enter_does_not_send_chinese_or_ime_composition() {
+    let mut app = desktop();
+    app.device = Some(json!({"route":"ble","calibrated":true}));
+    app.hub.video.publish(414, 736, vec![50; 414 * 736 * 3]);
+    let keyboard = |app: &mut Desktop, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(350., 400.))),
+            events,
+            ..Default::default()
+        };
+        let _ = app.ctx.clone().run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.text_input(ui, true));
+        });
+    };
+    let enter = || Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    app.refocus_text = true;
+    app.typing = "中文".into();
+    keyboard(&mut app, vec![]);
+    assert!(app.ctx.wants_keyboard_input());
+    keyboard(&mut app, vec![enter()]);
+    assert!(app.task.is_none());
+    assert_eq!(app.typing, "中文");
+    assert!(app.ctx.wants_keyboard_input());
+    app.typing = "zhong".into();
+    keyboard(&mut app, vec![Event::Ime(ImeEvent::Disabled), enter()]);
+    assert!(app.task.is_none());
+    assert_eq!(app.typing, "zhong");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyboard_switch_needs_a_confirmed_mirror_and_an_idle_controller() -> Result<()> {
+    let mut p = Preview::new()?;
+    p.app.open_panel(Some(Page::Desk));
+    p.app.shortcut_keys = true;
+    p.app.typing = "你好".into();
+    let frame = |app: &mut Desktop, size, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        app.ctx.clone().run(input, |ctx| app.render(ctx))
+    };
+    let small = vec2(720., 390.);
+    for size in [
+        small,
+        vec2(840., 570.),
+        vec2(880., 650.),
+        vec2(960., 690.),
+        vec2(1920., 1080.),
+    ] {
+        frame(&mut p.app, size, vec![]);
+        let output = frame(&mut p.app, size, vec![]);
+        for label in ["发送", "切换手机输入法", "退格", "→"] {
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == label && s.clip_rect.contains_rect(t.visual_bounding_rect())
+            )), "{label} clipped at {size:?}");
+        }
+    }
+    let click = |app: &mut Desktop| {
+        frame(app, small, vec![]);
+        let at = frame(app, small, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "切换手机输入法" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("phone keyboard switch");
+        frame(app, small, vec![Event::PointerMoved(at)]);
+        frame(app, small, vec![button(at, true)]);
+        frame(app, small, vec![button(at, false)]);
+    };
+    p.app.hub.video.clear();
+    click(&mut p.app);
+    assert!(p.app.task.is_none());
+    p.app.hub.video.reset(true);
+    p.app.hub.video.publish(414, 736, vec![50; 414 * 736 * 3]);
+    click(&mut p.app);
+    assert!(p.app.task.is_none());
+    let epoch = p.app.hub.video.preview().0.unwrap().epoch;
+    assert!(p.app.hub.video.confirm(epoch));
+    p.app.task = Some(Task::Type);
+    click(&mut p.app);
+    assert!(p.app.task == Some(Task::Type));
+    p.app.task = None;
+    click(&mut p.app);
+    assert!(p.app.task == Some(Task::Key));
+    p.idle().await;
+    assert_eq!(p.app.typing, "你好");
+    let lines = p.finish()?;
+    assert_eq!(lines.iter().filter(|l| *l == "key ctrl+space").count(), 1);
+    Ok(())
+}
+
+#[test]
 fn reconnect_clears_receiver_warning_without_losing_a_board_error() {
     let mut app = desktop();
     app.error = Some("board".into());

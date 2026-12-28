@@ -23,6 +23,8 @@ Windows 和 macOS 分别优先使用系统的 Media Foundation 与 VideoToolbox�
 | 用途 | 上游组件 | 锁定版本声明的许可证 |
 | --- | --- | --- |
 | MCP 服务 | [rmcp 3.16.0](https://crates.io/crates/rmcp/3.16.0) | Apache-2.0 |
+| 全拼输入 | [pinyin 0.11.0](https://crates.io/crates/pinyin/0.11.0)，使用随包提供的 [pinyin-data 0.15.0](https://github.com/mozillazg/pinyin-data) | MIT |
+| Windows 本地文字识别接口 | [windows 0.62.2](https://crates.io/crates/windows/0.62.2) | MIT OR Apache-2.0 |
 | 固件刷写 | [espflash 4.7.0](https://crates.io/crates/espflash/4.7.0) | MIT OR Apache-2.0 |
 | 串口 | [serialport 4.10.1](https://crates.io/crates/serialport/4.10.1) | MPL-2.0 |
 | 媒体依赖 | [Symphonia 0.6.1](https://crates.io/crates/symphonia/0.6.1) 及相关编解码库 | MPL-2.0 |

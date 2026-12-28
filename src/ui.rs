@@ -680,17 +680,12 @@ impl Desktop {
                             }
                             if prior == Some(Task::Type) {
                                 self.refocus_text = false;
-                                let confirmed = self.typed.load(Ordering::Acquire);
-                                let total = self.typing.len();
-                                if confirmed > 0
-                                    && confirmed <= total
-                                    && self.typing.is_char_boundary(confirmed)
-                                {
-                                    self.typing.drain(..confirmed);
-                                    let sent =
-                                        format!("控制板已确认 {confirmed} / {total} 个字符。");
+                                let (bytes, confirmed, total) = self.text_progress();
+                                if bytes > 0 {
+                                    self.typing.drain(..bytes);
+                                    let reason = self.error.take().unwrap_or_default();
                                     self.error = Some(format!(
-                                        "{sent}已保留未确认部分，请核对手机后再发送。"
+                                        "{reason}已确认 {confirmed} / {total} 个字符。已保留未确认部分，请核对手机后再发送。"
                                     ));
                                 } else if total > 0 && self.error.is_none() {
                                     self.toast("输入已中止，请先核对手机上已显示的内容。");

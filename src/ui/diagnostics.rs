@@ -1,7 +1,10 @@
 //! Operator-initiated, local-only performance diagnostics. The export uses
 //! timings and known enums. Never serialize settings, endpoints or a frame.
 use super::*;
-use crate::{metrics::distribution, video::Frame as VideoFrame};
+use crate::{
+    metrics::{distribution, input_latency_ms},
+    video::Frame as VideoFrame,
+};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -229,7 +232,9 @@ impl Desktop {
             note(ui, "投屏后显示解码与预览耗时。");
         }
         let preview = self.preview_window.report();
-        let commands = self.hub.control.timings.report(true);
+        let timings = &self.hub.control.timings;
+        let input = input_latency_ms(&self.hub.activity, timings);
+        let status = timings.stats(true, "status");
         rule(ui);
         Grid::new("time_rows")
             .min_col_width(74.)
@@ -240,11 +245,13 @@ impl Desktop {
                 }
                 ui.end_row();
                 for (title, item) in [
+                    ("本机手势", &input["desktop_pointer"]),
+                    ("MCP 点击", &input["mcp_tap"]),
+                    ("移动应答", &input["board_move"]),
+                    ("单击应答", &input["board_click"]),
+                    ("连接检查", &status),
                     ("视频解码", &preview["decode"]),
                     ("预览准备", &preview["publish_to_ui"]),
-                    ("鼠标移动", &commands["move"]),
-                    ("单击应答", &commands["click"]),
-                    ("连接检查", &commands["status"]),
                 ] {
                     ui.label(title);
                     for p in ["p50_ms", "p95_ms"] {
@@ -261,11 +268,11 @@ impl Desktop {
         rule(ui);
         note(
             ui,
-            "预览准备从解码完成计至界面提交纹理。控制板耗时含固件执行与应答，均不含手机显示延迟。",
+            "本机手势含定位、长按和拖动。MCP 点击返回截图时，耗时包含等待画面的时间。控制板应答已计入操作耗时。",
         );
         note(
             ui,
-            "仅统计最近 120 帧和各 64 条指令与操作。复制内容不含地址、密钥、输入内容或画面。",
+            "预览准备从解码完成计至界面提交纹理。保留最近 120 帧，各操作和指令分别保留最近 64 次。复制内容不含地址、密钥、输入内容或画面。",
         );
     }
 }

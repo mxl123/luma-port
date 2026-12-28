@@ -30,8 +30,14 @@ impl Desktop {
 
     pub(super) fn connected_desk(&mut self, ui: &mut Ui, status: &str) {
         let c = colors(ui);
-        let compact = ui.ctx().content_rect().height() < 570.;
-        if compact && self.shortcut_keys {
+        let height = ui.ctx().content_rect().height();
+        let compact = height < 570.;
+        // Reserve the full keyboard and IME guidance before showing tool rows.
+        if self.shortcut_keys && height < 650. {
+            if height < 430. {
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.spacing_mut().interact_size.y = 26.;
+            }
             let busy = self.task == Some(Task::Type);
             if ui
                 .add_enabled(!busy, Button::new("收起键盘").frame_when_inactive(false))

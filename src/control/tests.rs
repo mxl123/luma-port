@@ -5,6 +5,7 @@ use iphone_mcp_link::mock::MockTransport;
 use iphone_mcp_motion::{MotionConfig, Screen};
 use std::{fs, time::SystemTime};
 
+mod chinese;
 mod swipe;
 mod verification;
 

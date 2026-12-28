@@ -192,6 +192,18 @@ impl Desktop {
         });
     }
 
+    // Control reports a byte offset in the original text, never the number
+    // of Pinyin keys sent. Keep truncation and the visible count in sync.
+    pub(super) fn text_progress(&self) -> (usize, usize, usize) {
+        let offset = self.typed.load(Ordering::Acquire);
+        let prefix = self.typing.get(..offset).unwrap_or_default();
+        (
+            prefix.len(),
+            prefix.chars().count(),
+            self.typing.chars().count(),
+        )
+    }
+
     pub(super) fn send_text(&mut self, refocus: bool) {
         if self.task.is_some() || !self.can_input() || self.typing.is_empty() {
             return;
@@ -340,6 +352,24 @@ impl Desktop {
 
     pub(super) fn handle_job_error(&mut self, prior: Option<Task>, error: &anyhow::Error) {
         use iphone_mcp_link::LinkError;
+        if prior == Some(Task::Type) {
+            // The control layer supplies fixed Chinese messages. Never show
+            // raw board replies, recognized text or submitted keys.
+            let top = error.to_string();
+            if top.starts_with("中文输入") {
+                // Desktop reports confirmed / total after draining the prefix.
+                let reason = if self.text_progress().0 > 0 {
+                    top.split_once("。已确认 ").map_or(top.as_str(), |(s, _)| s)
+                } else {
+                    top.as_str()
+                };
+                self.error = Some(format!(
+                    "{}。",
+                    short_message(reason).trim_end_matches('。')
+                ));
+                return;
+            }
+        }
         let lower = format!("{error:#}").to_ascii_lowercase();
         let has = |patterns: &[&str]| patterns.iter().any(|s| lower.contains(s));
         let message = if has(&["无法确认按键已松开"]) {

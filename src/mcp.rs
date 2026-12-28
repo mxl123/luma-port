@@ -85,6 +85,7 @@ impl Phone {
             "height": h,
             "paused": self.hub.control.paused(),
             "fast_taps_allowed": self.hub.control.mcp_estimates_allowed(),
+            "input_latency_ms": crate::metrics::input_latency_ms(&self.hub.activity, &self.hub.control.timings),
             "coordinate_origin": "top-left",
             "stream": stream,
             "profiles": self.hub.control.profiles(),
@@ -241,7 +242,7 @@ impl Phone {
     }
 
     #[tool(
-        description = "Get configured portrait coordinate size, saved per-resolution profiles, presets, and mirror status. Works even when disconnected."
+        description = "Get portrait coordinate size, profiles, presets, mirror status and input_latency_ms. Timings separate desktop gestures, MCP taps (including optional observation), and board movement/click replies. Works even when disconnected."
     )]
     async fn screen_info(&self) -> Reply {
         self.finish("screen_info", Instant::now(), Ok(success(self.info())))
@@ -343,7 +344,7 @@ impl Phone {
 
     #[tool(
         name = "type",
-        description = "Type ASCII text on the English keyboard. Tab and newline are supported."
+        description = "Type into a focused text field. English keyboard accepts ASCII with Tab and newline. Windows Chinese OCR requires the iPhone Simplified Chinese Full Pinyin keyboard and a confirmed portrait mirror. Start with a Han character, up to 128 characters including digits, spaces and common Chinese punctuation. Matches numbered candidates and verifies the resulting Han text. On failure inspect the field and any pending composition before retrying."
     )]
     async fn type_text(&self, Parameters(p): Parameters<TypeText>) -> Reply {
         self.action("type", json!(p)).await
@@ -400,6 +401,39 @@ impl Phone {
             Ok(success(json!({"paused":self.hub.control.paused()}))),
         )
     }
+}
+
+#[test]
+fn screen_info_keeps_input_timings_separate_from_polling_and_private_data() {
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(crate::settings::secret());
+    let phone = Phone {
+        hub: Hub::new(dir, (414, 736)),
+        tool_router: Phone::tool_router(),
+    };
+    let hub = &phone.hub;
+    hub.record(true, "pointer", Duration::from_millis(250), true);
+    hub.record(false, "tap", Duration::from_millis(180), true);
+    hub.record(false, "tap", Duration::from_secs(2), false);
+    hub.record(true, "private", Duration::from_secs(1), true);
+    hub.control
+        .timings
+        .record(true, "move", Duration::from_millis(42), true);
+    for _ in 0..70 {
+        hub.record(false, "screen_info", Duration::ZERO, true);
+        hub.control
+            .timings
+            .record(true, "status", Duration::ZERO, true);
+    }
+    assert_eq!(
+        phone.info()["input_latency_ms"],
+        json!({
+            "desktop_pointer":{"samples":1,"failed":0,"p50_ms":250.,"p95_ms":250.},
+            "mcp_tap":{"samples":1,"failed":1,"p50_ms":180.,"p95_ms":180.},
+            "board_move":{"samples":1,"failed":0,"p50_ms":42.,"p95_ms":42.},
+            "board_click":{"samples":0,"failed":0,"p50_ms":null,"p95_ms":null}
+        })
+    );
 }
 
 #[tool_handler(router=self.tool_router)]

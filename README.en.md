@@ -63,6 +63,16 @@ In Controls (操控), double-click the scroll speed slider to reset it to 100%. 
 
 After a successful connection the desktop remembers the board. It automatically reconnects on startup and after link loss, verifying the USB identity or using the saved Wi-Fi endpoint and token. Choose Disconnect (断开) or Stop reconnecting (停止自动重连) to cancel until the next manual connection. The phone must still be paired with the board for Bluetooth input.
 
+## Type Simplified Chinese on Windows
+
+Install the Simplified Chinese OCR language pack (`zh-Hans`) on Windows. Hold the iPhone upright and approve the mirroring session. Focus a text field on the iPhone and select Simplified Chinese Pinyin (full spelling). Switch Phone Keyboard (切换手机输入法) sends Ctrl+Space to cycle through the phone’s keyboards. Check the selected keyboard in the preview.
+
+In Controls → Keyboard (操控 → 键盘输入), try `你好` and click Send (发送). MCP clients can call `type` with `{"text":"你好"}`. Start with a Chinese character and keep each request to one line of up to 128 characters. You can include digits, spaces and `，。！？：；、`. Switch to the English keyboard for separate ASCII requests of up to 1,024 characters.
+
+LumaPort types Pinyin in groups of up to four Chinese characters. It uses local OCR to read the number of a unique matching candidate, presses that number key and checks the resulting characters in the field. Digits, spaces and punctuation receive only a board acknowledgment.
+
+Rare characters, multiple pronunciations, line wrapping and obscured text can interrupt verification. If a match or the result cannot be verified, LumaPort stops without retrying. Check for pending Pinyin and text already entered before continuing. Avoid sending sensitive text or sharing screenshots of the field.
+
 ## Connect an AI client
 
 Open Settings (设置), switch to the MCP tab and copy the full URL, JSON configuration or Codex TOML. Use a client that supports **Streamable HTTP** on the same computer. The server listens only on `127.0.0.1` and uses port `17861` by default.

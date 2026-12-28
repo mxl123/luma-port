@@ -91,6 +91,7 @@ fn system_fonts(use_system: bool) -> FontDefinitions {
     let cjk = if cfg!(windows) {
         load("cjk", r"C:\Windows\Fonts\msyh.ttc", 0)
             || load("cjk", r"C:\Windows\Fonts\simhei.ttf", 0)
+            || load("cjk", r"C:\Windows\Fonts\simsun.ttc", 0)
     } else {
         load("cjk", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0)
             || load("cjk", "/System/Library/Fonts/PingFang.ttc", 0)

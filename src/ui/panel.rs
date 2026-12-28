@@ -312,24 +312,60 @@ impl Desktop {
         self.board_page(ui);
     }
 
+    fn typing_issue(&self) -> Option<String> {
+        if self.typing.is_empty() {
+            return None;
+        }
+        if self.typing.chars().any(char::is_control) {
+            return Some("请只输入单行文字。".into());
+        }
+        if let Err(error) = crate::control::validate_text(&self.typing) {
+            return Some(error.to_string());
+        }
+        if self.typing.is_ascii() {
+            return None;
+        }
+        if !crate::ocr::available() {
+            return Some(
+                if cfg!(windows) {
+                    "请安装 Windows 简体中文文字识别语言包并重启应用。"
+                } else {
+                    "此系统暂不支持中文输入。"
+                }
+                .into(),
+            );
+        }
+        if !self
+            .hub
+            .video
+            .latest()
+            .is_ok_and(|f| !f.map(self.size).landscape())
+        {
+            return Some("中文输入需要竖屏投屏，请先连接并确认镜像。".into());
+        }
+        None
+    }
+
     pub(super) fn text_input(&mut self, ui: &mut Ui, ready: bool) {
-        let mut supported = true;
+        let mut issue = None;
         ui.horizontal(|ui| {
+            // Enter accepts the local IME candidate. Only an explicit click
+            // may send a Chinese draft, even on the frame the IME commits.
+            let ime = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_))));
+            let allow_enter = !ime && self.typing.is_ascii();
             let edit = TextEdit::singleline(&mut self.typing)
-                .hint_text("输入英文、数字或符号")
+                .return_key(allow_enter.then_some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)))
+                .hint_text("输入中文、英文或数字")
                 .margin(Margin::symmetric(9, 8))
                 .desired_width((ui.available_width() - 79.).max(60.));
             let response = ui
                 .add_enabled(ready && self.task != Some(Task::Type), edit)
-                .on_hover_text("先点选 iPhone 输入框并切到英文键盘。按回车发送。")
+                .on_hover_text("先点选 iPhone 输入框。英文用英文键盘，按回车发送。中文用简体中文全拼，点「发送」。")
                 .on_disabled_hover_text("先连接并配对控制板，恢复操控后即可输入");
-            supported = self.typing.len() <= 1024
-                && self
-                    .typing
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() || b == b' ');
-            let can_send = ready && self.task.is_none() && !self.typing.is_empty() && supported;
-            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            issue = self.typing_issue();
+            let can_send = ready && self.task.is_none() && !self.typing.is_empty() && issue.is_none();
+            let enter = allow_enter && self.typing.is_ascii()
+                && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let submit = ui
                 .add_enabled(can_send, Button::new("发送").min_size(vec2(52., 31.)))
                 .clicked();
@@ -344,8 +380,7 @@ impl Desktop {
             }
         });
         if self.task == Some(Task::Type) && !self.typing.is_empty() {
-            let count = self.typed.load(Ordering::Acquire);
-            let total = self.typing.len();
+            let (_, count, total) = self.text_progress();
             ui.horizontal(|ui| {
                 ui.add(
                     ProgressBar::new(count as f32 / total as f32)
@@ -359,9 +394,24 @@ impl Desktop {
                     self.pause(true);
                 }
             });
+        } else if let Some(reason) = issue {
+            ui.colored_label(colors(ui).error, reason);
+        } else if !self.typing.is_ascii() {
+            note(ui, "请点选 iPhone 输入框，切到简体中文全拼，保持候选可见。点「发送」输入单行文字，最多 128 个字符。");
         }
         if self.shortcut_keys && self.device.is_some() {
             ui.add_enabled_ui(ready && self.task.is_none(), |ui| {
+                if ui
+                    .add_enabled(
+                        self.hub.video.latest().is_ok(),
+                        Button::new("切换手机输入法").min_size(vec2(ui.available_width(), 30.)),
+                    )
+                    .on_hover_text("向 iPhone 发送 Ctrl + 空格。请在投屏中确认已切到所需输入法。")
+                    .on_disabled_hover_text("先确认投屏、恢复操控，并等待当前操作结束。")
+                    .clicked()
+                {
+                    self.action("key", json!({"combo":"ctrl+space"}));
+                }
                 for row in [
                     [
                         ("回车", "enter"),
@@ -385,12 +435,6 @@ impl Desktop {
                     });
                 }
             });
-        }
-        if !supported {
-            ui.colored_label(
-                colors(ui).error,
-                "仅支持英文键盘可输入的字符，最多 1024 个。",
-            );
         }
     }
 

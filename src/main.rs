@@ -7,6 +7,7 @@ mod control;
 mod integration;
 mod mcp;
 mod metrics;
+mod ocr;
 mod receiver;
 mod settings;
 mod ui;

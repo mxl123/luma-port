@@ -270,7 +270,7 @@ impl Control {
         Ok(report)
     }
 
-    fn recheck(&self, session: &mut Session, key: InputSession) -> Result<()> {
+    pub(super) fn recheck(&self, session: &mut Session, key: InputSession) -> Result<()> {
         let route = session.route;
         let result = session.status(self.paused(), false);
         if session.route != route {

@@ -2,7 +2,9 @@
 //! Call blocking operations on a worker. A competing input fails immediately,
 //! so a delayed tap cannot run unexpectedly on a later screen.
 
+mod chinese;
 mod frames;
+pub use chinese::validate_text;
 mod gesture;
 mod verification;
 pub use gesture::Gesture;
@@ -421,6 +423,11 @@ impl Control {
     pub fn call_at(&self, tool: &str, args: &Value, epoch: u64) -> Result<Value> {
         let command: Command =
             serde_json::from_value(json!({(tool): args})).context("手机操控参数有误")?;
+        if let Command::Type { text } = &command {
+            if !text.is_ascii() {
+                return self.type_chinese(text, epoch, |_| {});
+            }
+        }
         let mut state = self.try_lock()?;
         let fast = state.fast;
         if matches!(command, Command::Status {}) {
@@ -449,6 +456,9 @@ impl Control {
         epoch: u64,
         confirmed: impl FnMut(usize),
     ) -> Result<()> {
+        if !text.is_ascii() {
+            return self.type_chinese(text, epoch, confirmed).map(|_| ());
+        }
         ensure!(text.len() <= 1024, "单次输入最多 1024 个 ASCII 字符");
         let mut state = self.try_lock()?;
         let fast = state.fast;
