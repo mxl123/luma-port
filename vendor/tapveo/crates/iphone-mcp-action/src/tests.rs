@@ -1,4 +1,4 @@
-// Modified by LumaPort: share frame pixels in tests.
+// Modified by LumaPort: share frame pixels and pass the detected screen map to live tracking tests.
 //! End-to-end tests against a fake firmware (line protocol) driving a simulated pointer, and a
 //! frame source that renders that pointer — exercises link + motion + vision + action together.
 
@@ -480,7 +480,8 @@ fn pre_move_frame_never_confirms_post_move_stability() {
     detector.diameter_pt = 22.0;
     let mut feedback = VisionFeedback::new(&mut source, &detector, (430.0, 932.0), Duration::ZERO, true, None, Default::default());
     let frame = feedback.src.latest().unwrap();
-    assert!(feedback.detect_frame(&frame, Some(Point::new(215.0, 466.0))).is_some());
+    let map = ScreenMap::detect(&frame.image, 430.0, 932.0);
+    assert!(feedback.detect_frame(&frame, &map, Some(Point::new(215.0, 466.0))).0.is_some());
     let start = Instant::now();
     assert_eq!(feedback.locate_stable(Some(Point::new(215.0, 466.0)), Some(SystemTime::now())).unwrap(), None);
     assert!(start.elapsed() >= Duration::from_millis(2500));

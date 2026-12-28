@@ -1,4 +1,4 @@
-// Modified by LumaPort: shared images, desktop pointer modes and shorter cancellable typing blocks.
+// Modified by LumaPort: shared images, live ring tracking, desktop pointer modes and cancellable typing.
 // Frame-dump environment hooks are removed so a parent process cannot enable capture to disk.
 //! The action API: one place that turns intents (`tap(x, y)`, `type("…")`, `screenshot`) into
 //! device commands. CLI, MCP server and tests all call this, so they behave the same.
@@ -330,24 +330,26 @@ impl StabilityWindow {
     }
 }
 
-/// Early arrival is restricted to a pair of independent, strong ring
-/// detections near the expected destination. Times come from the receiver,
-/// not from repeated reads or the time the detector spent running.
+/// A thick border lowers circularity even on an intact ring. Only use this
+/// threshold with unique, complete, non-clipped rings on a bound stream.
+const COMPLETE_RING_SCORE: f64 = 0.86;
+
+/// Two distinct receiver timestamps, never two polls of the same image.
 #[derive(Default)]
 struct Arrival(Option<(Point, SystemTime)>);
 
 impl Arrival {
-    fn observe(&mut self, expected: Point, detected: Option<(Point, f64)>,
+    fn observe(&mut self, expected: Option<Point>, detected: Option<(Point, f64)>,
         captured: SystemTime, eligible: bool) -> Option<(Point, bool)> {
         let previous = self.0.take();
         let (p, _) = detected.filter(|(p, score)| {
-            eligible && *score >= 0.91 && p.dist(&expected) <= 2.0
+            eligible && *score >= COMPLETE_RING_SCORE && expected.is_none_or(|q| p.dist(&q) <= 2.0)
         })?;
         self.0 = Some((p, captured));
         let (last, at) = previous?;
         let gap = captured.duration_since(at).ok()?;
         ((Duration::from_millis(12)..=Duration::from_millis(70)).contains(&gap)
-            && last.dist(&p) <= 1.5).then_some((p, true))
+            && last.dist(&p) <= 1.0).then_some((p, true))
     }
 }
 
@@ -356,6 +358,7 @@ impl Arrival {
 struct Diag {
     timing: LocateTiming,
     evidence: Evidence,
+    ring_pair: bool,
 }
 
 /// How to reach a tap target through a visible anchor (see [`Actions::tap_via`]).
@@ -429,23 +432,6 @@ impl VisionFeedback<'_> {
 }
 
 impl VisionFeedback<'_> {
-    /// On a miss in ring mode, work out why (a second, diagnostic pass over the same frame) and
-    /// keep the one-word verdict; with `IPHONE_MCP_DIAG_FILE` set also append the full record.
-    fn note_miss(&mut self, f: &Frame, map: &ScreenMap, hint: Option<Point>, found: bool) {
-        if found {
-            self.last_miss = None;
-            return;
-        }
-        if self.det.ring.is_none() {
-            return;
-        }
-        let (_, diag) = self.det.detect_diag(&f.image, map, hint.map(|p| (p.x, p.y)));
-        let Some(diag) = diag else { return };
-        let verdict = diag.verdict();
-        log::debug!("pointer not found in frame #{}: {verdict}", f.seq);
-        self.last_miss = Some(verdict);
-    }
-
     /// Offline sources (files, replays): one grab; the whole call counts as waiting for a frame.
     fn locate_offline_timed(&mut self, hint: Option<Point>) -> Result<Option<Point>> {
         self.diag = Diag::default();
@@ -455,14 +441,11 @@ impl VisionFeedback<'_> {
         r
     }
 
-    /// Detected position and the detector's score.
-    fn detect_frame(&mut self, f: &Frame, hint: Option<Point>) -> Option<(Point, f64)> {
-        let map = ScreenMap::detect(&f.image, self.screen.0, self.screen.1);
-        // Ring mode ignores the motion prior; the grey-disc fallback gets the hint window only.
-        let d = self.det.detect_opts(&f.image, &map, hint.map(|p| (p.x, p.y)), None, hint.is_none());
+    fn detect_frame(&mut self, f: &Frame, map: &ScreenMap, hint: Option<Point>) -> (Option<(Point, f64)>, bool) {
+        let (d, complete, diag) = self.det.detect_live(&f.image, map, hint.map(|p| (p.x, p.y)));
         self.requires_motion_verification |= d.is_some_and(|d| d.requires_motion_verification);
-        self.note_miss(f, &map, hint, d.is_some());
-        d.map(|d| (Point::new(d.x_pt, d.y_pt), d.score as f64))
+        self.last_miss = diag.filter(|_| d.is_none()).map(|d| d.verdict());
+        (d.map(|d| (Point::new(d.x_pt, d.y_pt), d.score as f64)), complete)
     }
 }
 
@@ -473,6 +456,10 @@ impl CursorFeedback for VisionFeedback<'_> {
     }
 
     fn evidence(&self) -> Evidence { Evidence { requires_motion_verification: self.requires_motion_verification, ..self.diag.evidence } }
+    fn repeat_confirmed(&self) -> bool {
+        if self.src.session_bound() { self.diag.ring_pair }
+        else { self.diag.evidence.confidence.is_some_and(|c| c >= 0.91) }
+    }
     fn begin_motion_verification(&mut self, at: Point, since: SystemTime) -> Result<bool> {
         self.verification_frame = None;
         if !self.fresh { return Ok(false); }
@@ -538,10 +525,37 @@ impl CursorFeedback for VisionFeedback<'_> {
         }
     }
 
-    /// Require agreeing fresh detections across the stability window (default 120 ms), or a
-    /// detected latest frame with no newer frame for `idle_ms`. Pre-move pictures are hints only,
-    /// never stable evidence.
     fn locate_stable(&mut self, hint: Option<Point>, since: Option<SystemTime>) -> Result<Option<Point>> {
+        self.track(hint, since, None)
+    }
+
+    fn locate_after_move(&mut self, from: Point, expected: Point, since: SystemTime) -> Result<Option<Point>> {
+        self.track(Some(expected), Some(since), Some(from))
+    }
+
+    fn locate(&mut self, hint: Option<Point>) -> Result<Option<Point>> {
+        let f = self.grab_after(SystemTime::now())?;
+        let map = ScreenMap::detect(&f.image, self.screen.0, self.screen.1);
+        if map.landscape() { bail!("mirrored frame is landscape; not clicking"); }
+        let prev = self.prev.as_ref().filter(|p| p.seq != f.seq).map(|p| p.image.as_ref());
+        // With a hint, stay in its window: a blind search on a home screen finds hover highlights
+        // and static icons (measured), which is worse than "not found".
+        let mut d = self.det.detect_opts(&f.image, &map, hint.map(|p| (p.x, p.y)), prev, hint.is_none());
+        if d.is_none() && prev.is_some() && hint.is_some() {
+            // The pointer may not have moved since the previous grab: look near the prediction
+            // only (a global search without the motion prior invites false matches).
+            d = self.det.detect_opts(&f.image, &map, hint.map(|p| (p.x, p.y)), None, false);
+        }
+        self.requires_motion_verification |= d.is_some_and(|d| d.requires_motion_verification);
+        self.prev = Some(f);
+        Ok(d.map(|d| Point::new(d.x_pt, d.y_pt)))
+    }
+}
+
+impl VisionFeedback<'_> {
+    /// Require fresh, agreeing frames or a stable idle picture. Once a move
+    /// was sent, the old location is not evidence for sending it a second time.
+    fn track(&mut self, hint: Option<Point>, since: Option<SystemTime>, origin: Option<Point>) -> Result<Option<Point>> {
         // Replays and synthetic snapshots are explicitly offline: capture timestamps cannot
         // establish real movement timing. Live sources always use the evidence window below.
         if !self.fresh { return self.locate_offline_timed(hint); }
@@ -557,7 +571,11 @@ impl CursorFeedback for VisionFeedback<'_> {
         let poll = Duration::from_millis(self.params.poll_ms);
         let mut evidence = StabilityWindow::with_config(self.params);
         let blind = hint.is_none();
-        let absent = Duration::from_millis(self.params.absent_ms);
+        // After a wake the pointer may still be fading in. Give the original
+        // two reports time to appear without sending any additional input.
+        let absent = if blind && since.is_some() && self.src.session_bound() {
+            Duration::from_millis(self.params.absent_ms.max(500)).min(timeout)
+        } else { Duration::from_millis(self.params.absent_ms) };
         let mut ever_seen = false;
         let mut hint = hint;
         let mut frames = 0u32;
@@ -566,15 +584,17 @@ impl CursorFeedback for VisionFeedback<'_> {
         let bound = self.src.session_bound();
         let mut arrival = Arrival::default();
         loop {
+            let mut hidden = false;
             match self.src.latest() {
                 Ok(f) => {
                     let mut matched = None;
                     if evidence.seq != Some(f.seq) {
-                        if ScreenMap::detect(&f.image, self.screen.0, self.screen.1).landscape() {
+                        let map = ScreenMap::detect(&f.image, self.screen.0, self.screen.1);
+                        if map.landscape() {
                             bail!("mirrored frame changed to landscape; not clicking");
                         }
                         frames += 1;
-                        let det = self.detect_frame(&f, hint);
+                        let (det, complete) = self.detect_frame(&f, &map, hint);
                         let fresh_frame = min_t.map_or(true, |t| f.captured >= t);
                         if fresh_frame && first_fresh.is_none() {
                             first_fresh = Some(t_start.elapsed());
@@ -582,9 +602,23 @@ impl CursorFeedback for VisionFeedback<'_> {
                         score = det.map(|d| d.1);
                         let p = det.map(|d| d.0);
                         evidence.observe(t_start.elapsed(), f.seq, fresh_frame, p);
-                        if let Some(target) = expected.filter(|_| bound && self.det.ring.is_some()) {
-                            matched = arrival.observe(target, det, f.captured, fresh_frame
-                                && !self.requires_motion_verification && f.age() <= Duration::from_millis(50));
+                        if bound && self.det.ring.is_some() && (expected.is_some() || blind) {
+                            let age = f.age();
+                            matched = arrival.observe(expected, det, f.captured, complete && fresh_frame
+                                && !self.requires_motion_verification && age <= Duration::from_millis(50));
+                            self.diag.ring_pair = matched.is_some();
+                            // A stationary picture can seed a move or trigger the existing
+                            // one-shot wake. It cannot confirm a move, probe or repeat.
+                            if blind && since.is_none() && !ever_seen {
+                                if complete && score.is_some_and(|v| v >= COMPLETE_RING_SCORE)
+                                    && age >= Duration::from_millis(self.params.idle_ms)
+                                {
+                                    matched = p.map(|point| (point, false));
+                                } else if p.is_none() {
+                                    hidden = age >= absent ||
+                                        (frames >= 3 && t_start.elapsed() >= Duration::from_millis(50));
+                                }
+                            }
                         }
                         if p.is_some() {
                             hint = p;
@@ -592,6 +626,15 @@ impl CursorFeedback for VisionFeedback<'_> {
                         }
                     }
                     if let Some((p, live)) = matched.or_else(|| evidence.evaluate(t_start.elapsed())) {
+                        if bound && origin.zip(expected).is_some_and(|(from, to)|
+                            from.dist(&to) >= 4.0 && from.dist(&p) <= 1.5)
+                        {
+                            if t_start.elapsed() >= timeout {
+                                bail!("pointer_lost: no visible departure from the original position; not clicking");
+                            }
+                            std::thread::sleep(poll);
+                            continue;
+                        }
                         if expected.is_some_and(|target| p.dist(&target) > 3.0)
                             && t_start.elapsed() < Duration::from_millis(220).min(timeout)
                         {
@@ -615,30 +658,12 @@ impl CursorFeedback for VisionFeedback<'_> {
             }
             // A blind locate whose fresh frames show no pointer at all: stop waiting, the caller wakes it.
             let absent_now = blind && !ever_seen && first_fresh.map_or(false, |f| t_start.elapsed().saturating_sub(f) >= absent);
-            if absent_now || t_start.elapsed() >= timeout {
+            if hidden || absent_now || t_start.elapsed() >= timeout {
                 self.diag.timing = LocateTiming { wait_frame_ms: iphone_mcp_motion::timing::ms(first_fresh.unwrap_or(t_start.elapsed())), stable_ms: iphone_mcp_motion::timing::ms(t_start.elapsed().saturating_sub(first_fresh.unwrap_or_default())), frames };
                 return Ok(None);
             }
             std::thread::sleep(poll);
         }
-    }
-
-    fn locate(&mut self, hint: Option<Point>) -> Result<Option<Point>> {
-        let f = self.grab_after(SystemTime::now())?;
-        let map = ScreenMap::detect(&f.image, self.screen.0, self.screen.1);
-        if map.landscape() { bail!("mirrored frame is landscape; not clicking"); }
-        let prev = self.prev.as_ref().filter(|p| p.seq != f.seq).map(|p| p.image.as_ref());
-        // With a hint, stay in its window: a blind search on a home screen finds hover highlights
-        // and static icons (measured), which is worse than "not found".
-        let mut d = self.det.detect_opts(&f.image, &map, hint.map(|p| (p.x, p.y)), prev, hint.is_none());
-        if d.is_none() && prev.is_some() && hint.is_some() {
-            // The pointer may not have moved since the previous grab: look near the prediction
-            // only (a global search without the motion prior invites false matches).
-            d = self.det.detect_opts(&f.image, &map, hint.map(|p| (p.x, p.y)), None, false);
-        }
-        self.requires_motion_verification |= d.is_some_and(|d| d.requires_motion_verification);
-        self.prev = Some(f);
-        Ok(d.map(|d| Point::new(d.x_pt, d.y_pt)))
     }
 }
 

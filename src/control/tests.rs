@@ -150,6 +150,45 @@ fn checked_mode_never_taps_without_mirror_and_bad_arguments_do_not_reach_board()
 }
 
 #[test]
+fn tap_tracks_ble_interval_without_shortening_long_presses() -> Result<()> {
+    let f = Fixture::new();
+    let c = f.controller();
+    c.set_fast(true)?;
+    let interval = Arc::new(AtomicU64::new(15));
+    let value = interval.clone();
+    c.connect_with(
+        || {
+            Ok(Client::new(move || {
+                let current = value.clone();
+                Ok(Box::new(MockTransport::new(move |line| {
+                    if line == "status" {
+                        vec![format!(
+                            "ok route=ble ble=secured ble_interval_ms={}",
+                            current.load(SeqCst)
+                        )]
+                    } else {
+                        vec!["ok".into()]
+                    }
+                })))
+            }))
+        },
+        430,
+        932,
+    )?;
+    let target = json!({"x":200,"y":400});
+    for (ms, hold) in [(15, 30), (8, 30), (20, 40), (30, 45), (0, 45)] {
+        interval.store(ms, SeqCst);
+        c.call("status", &json!({}))?;
+        assert_eq!(c.call("tap", &target)?["hold_ms"], hold);
+        assert_eq!(
+            c.call("long_press", &json!({"x":200,"y":400,"ms":700}))?["hold_ms"],
+            700
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn long_press_preserves_every_supported_duration_on_the_wire() -> Result<()> {
     let fixture = Fixture::new();
     let c = fixture.controller();
@@ -281,6 +320,121 @@ fn real_ring_detector_follows_simulated_hid_and_fast_path_uses_calibrated_steps(
     assert_eq!(rig.count("home"), 0);
     assert_eq!(rig.count("click"), 3);
     assert!(rig.count("pace 40") >= 2);
+    Ok(())
+}
+
+#[test]
+fn hidden_calibrated_cursor_gets_one_visible_wake_and_no_blind_click() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    let image = Arc::new(RgbImage::new(430, 932));
+    let start = SystemTime::now();
+    let c = Control::new(f.dir(), move || {
+        let seq = start.elapsed().unwrap().as_millis() as u64 / 16;
+        Ok((
+            image.clone(),
+            start + Duration::from_millis(seq * 16),
+            seq,
+            1,
+        ))
+    });
+    let mut profile = MotionConfig {
+        calibrated: true,
+        ..Default::default()
+    };
+    profile.gain_x.points = vec![(5., 0.45), (10., 0.69), (20., 1.15)];
+    profile::save(&f.dir(), &profile)?;
+    rig.connect(&c, |_| {})?;
+    assert!(c.call("tap", &json!({"x":200,"y":300})).is_err());
+    assert_eq!(rig.count("move "), 2);
+    assert_eq!(rig.count("move 10 0"), 1);
+    assert_eq!(rig.count("move -10 0"), 1);
+    assert_eq!(rig.count("click left"), 0);
+    Ok(())
+}
+
+#[test]
+fn live_frames_with_a_stationary_origin_never_authorize_a_click() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    let image = ring(150, 300);
+    let start = SystemTime::now();
+    let c = Control::new(f.dir(), move || {
+        let seq = start.elapsed().unwrap().as_millis() as u64 / 16;
+        Ok((
+            image.clone(),
+            start + Duration::from_millis(seq * 16),
+            seq,
+            1,
+        ))
+    });
+    rig.connect(&c, |_| {})?;
+    assert!(c.call("tap", &json!({"x":200.5,"y":300.5})).is_err());
+    assert_eq!(rig.count("move "), 1);
+    assert_eq!(rig.count("click left"), 0);
+    Ok(())
+}
+
+#[test]
+fn late_mirror_never_turns_the_unchanged_origin_into_a_second_move() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    *rig.position.lock().unwrap() = (150, 300);
+    let phone = rig.clone();
+    let issued = Arc::new(Mutex::new(None::<Instant>));
+    let first = issued.clone();
+    let start = SystemTime::now();
+    let c = Control::new(f.dir(), move || {
+        let visible = first
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(360));
+        let (x, y) = if visible {
+            *phone.position.lock().unwrap()
+        } else {
+            (150, 300)
+        };
+        let seq = start.elapsed().unwrap().as_millis() as u64 / 16;
+        Ok((ring(x, y), start + Duration::from_millis(seq * 16), seq, 1))
+    });
+    rig.connect(&c, move |line| {
+        if line.starts_with("move ") {
+            issued.lock().unwrap().get_or_insert_with(Instant::now);
+        }
+    })?;
+    let result = c.call("tap", &json!({"x":200.5,"y":300.5}))?;
+    assert_eq!(rig.count("move "), 1);
+    assert_eq!(result["corrections"], 0);
+    assert_eq!(rig.count("click left"), 1);
+    Ok(())
+}
+
+#[test]
+fn calibrated_short_axis_move_uses_one_report_and_verifies_landing() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    *rig.position.lock().unwrap() = (150, 300);
+    let phone = rig.clone();
+    let start = SystemTime::now();
+    let c = Control::new(f.dir(), move || {
+        let (x, y) = *phone.position.lock().unwrap();
+        let seq = start.elapsed().unwrap().as_millis() as u64 / 16;
+        Ok((ring(x, y), start + Duration::from_millis(seq * 16), seq, 1))
+    });
+    let mut profile = MotionConfig {
+        calibrated: true,
+        ..Default::default()
+    };
+    profile.gain_x.points = vec![(20., 1.), (40., 1.)];
+    profile::save(&f.dir(), &profile)?;
+    rig.connect(&c, |_| {})?;
+    let result = c.call("tap", &json!({"x":184.5,"y":300.5}))?;
+    let leg = &result["timing"]["stages"][1];
+    assert_eq!(leg["step"], 40);
+    assert_eq!(leg["counts"], json!([34, 0]));
+    assert!(leg["frames"].as_u64().unwrap() >= 2);
+    assert!(result["error_pt"].as_f64().unwrap() < 1.);
+    assert_eq!(rig.count("click left"), 1);
     Ok(())
 }
 
@@ -560,6 +714,48 @@ fn pointer_benchmark() -> Result<()> {
         assert_eq!(hits, 20);
     }
     assert_eq!(rig.count("click left"), 40);
+    Ok(())
+}
+
+#[test]
+fn thick_ring_repeats_use_live_frames_and_still_probe_after_pause() -> Result<()> {
+    let f = Fixture::new();
+    let rig = Rig::default();
+    *rig.position.lock().unwrap() = (150, 300);
+    let phone = rig.clone();
+    let start = SystemTime::now();
+    let c = Control::new(f.dir(), move || {
+        let (x, y) = *phone.position.lock().unwrap();
+        let seq = start.elapsed().unwrap().as_millis() as u64 / 16;
+        let mut image = RgbImage::new(430, 932);
+        // Reproduce the thick red iPhone pointer. A complete ring can
+        // score below 0.91 because circularity depends on stroke width.
+        for i in -15i32..=15 {
+            for j in -15i32..=15 {
+                if (100..=225).contains(&(i * i + j * j)) {
+                    image.put_pixel((x + i) as u32, (y + j) as u32, Rgb([210, 20, 20]));
+                }
+            }
+        }
+        Ok((
+            Arc::new(image),
+            start + Duration::from_millis(seq * 16),
+            seq,
+            1,
+        ))
+    });
+    rig.connect(&c, |_| {})?;
+    let args = json!({"x":150,"y":300});
+    let first = c.call("tap", &args)?;
+    assert_eq!(first["timing"]["probe"], "run");
+    let before = rig.count("move ");
+    let again = c.call("tap", &args)?;
+    assert_eq!(again["timing"]["probe"], "skipped_confident");
+    assert_eq!(rig.count("move "), before);
+    assert_eq!(rig.count("click left"), 2);
+    c.set_paused(true);
+    c.set_paused(false);
+    assert_eq!(c.call("tap", &args)?["timing"]["probe"], "run");
     Ok(())
 }
 

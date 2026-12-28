@@ -1,4 +1,4 @@
-// Modified by LumaPort: permit partial detector settings in a legacy config.
+// Modified by LumaPort: partial legacy settings and single-pass live ring diagnostics.
 //! AssistiveTouch pointer detection.
 //!
 //! The pointer is a translucent grey disc (size set in AssistiveTouch > Pointer Style). We match
@@ -171,6 +171,23 @@ impl CursorDetector {
         (pick_hit(&hits, map, hint), Some(diag))
     }
 
+    /// Live tracking without a prior image. The flag only describes a single complete
+    /// ring in the whole frame, before any hint-based ranking. A miss includes its
+    /// diagnostics from this same search. Grey-disc tracking stays local with a hint.
+    pub fn detect_live(
+        &self,
+        img: &RgbImage,
+        map: &ScreenMap,
+        hint: Option<(f64, f64)>,
+    ) -> (Option<Detection>, bool, Option<crate::ring::RingDiag>) {
+        let Some(ring) = &self.ring else {
+            return (self.detect_opts(img, map, hint, None, hint.is_none()), false, None);
+        };
+        let (hits, diag) = ring.find_all_diag(img, map, &[]);
+        let unique = matches!(hits.as_slice(), [hit] if hit.ordinary);
+        (pick_hit(&hits, map, hint), unique, Some(diag))
+    }
+
     /// Local re-detect used after the strict detector lost the pointer: relaxed colour/shape
     /// limits, but only rings whose centre lies within `radius_pt` of the predicted `hint`.
     /// `None` without ring mode (the grey-disc matcher has its own windowed search).
@@ -234,23 +251,10 @@ impl CursorDetector {
                     }
                 }
             }
-            // Several rings (should not happen): prefer the one nearest the hint.
-            let pick = match hint {
-                Some((hx, hy)) => hits.iter().min_by(|a, b| {
-                    let d = |h: &crate::ring::RingHit| {
-                        let (x, y) = map.px_to_pt(h.x_px, h.y_px);
-                        (x - hx).powi(2) + (y - hy).powi(2)
-                    };
-                    d(a).total_cmp(&d(b))
-                }),
-                None => hits.first(),
-            };
-            if let Some(h) = pick {
-                let (x_pt, y_pt) = map.px_to_pt(h.x_px, h.y_px);
-                return Some(Detection { x_px: h.x_px, y_px: h.y_px, x_pt, y_pt, score: h.score, requires_motion_verification: h.requires_motion_verification });
+            if hits.is_empty() {
+                log::debug!("no colour ring found");
             }
-            log::debug!("no colour ring found");
-            return None;
+            return pick_hit(&hits, map, hint);
         }
         let r_px = (self.diameter_pt / 2.0 * map.px_per_pt()).max(2.0);
         let k = ((r_px / 5.0).floor() as usize).max(1);
@@ -566,6 +570,10 @@ mod tests {
         let mut det = CursorDetector { diameter_pt: 22.0, ..Default::default() };
         let d = det.detect(&img, &map, None, None).expect("ordinary grey-pointer mode");
         assert!((d.x_pt - 50.0).abs() < 2.0 && (d.y_pt - 50.0).abs() < 2.0, "{d:?}");
+        let hint = Some((50.0, 50.0));
+        let (hit, unique, diag) = det.detect_live(&img, &map, hint);
+        assert_eq!(hit, det.detect_opts(&img, &map, hint, None, false));
+        assert!(!unique && diag.is_none());
 
         det.ring = Some(crate::ring::RingColor::default());
         assert!(det.detect(&img, &map, None, None).is_none());

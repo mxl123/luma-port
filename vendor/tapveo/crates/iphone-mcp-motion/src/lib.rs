@@ -1,4 +1,4 @@
-// Modified by LumaPort: local recovery, interruptible drag waits and ACK-based calibration.
+// Modified by LumaPort: local recovery, interruptible drag waits, live repeat checks and ACK-based calibration.
 //! Motion: turn "put the pointer at (x, y) iPhone points" into relative HID mouse moves.
 //!
 //! iOS has no absolute pointer for HID mice and applies **pointer acceleration**: the distance
@@ -83,8 +83,18 @@ pub trait CursorFeedback {
         let _ = since;
         self.locate(hint)
     }
+    /// The origin lets live sources distinguish a late mirror from a genuine
+    /// undershoot. A plain feedback implementation keeps its existing policy.
+    fn locate_after_move(&mut self, _from: Point, expected: Point, since: std::time::SystemTime) -> Result<Option<Point>> {
+        self.locate_stable(Some(expected), Some(since))
+    }
     /// How trustworthy the last stable observation is (feeds [`ProbePolicy::OnDoubt`]).
     fn evidence(&self) -> Evidence { Evidence::default() }
+    /// A live desktop source can require stronger identity evidence than
+    /// a single shape score before skipping the repeated-target excursion.
+    fn repeat_confirmed(&self) -> bool {
+        self.evidence().confidence.is_some_and(|c| c >= 0.91)
+    }
     /// Time breakdown of the last `locate_stable` call (cleared by reading it).
     fn take_timing(&mut self) -> LocateTiming { LocateTiming::default() }
     /// Local re-detect after the strict detector lost the pointer: relaxed limits, only rings within
@@ -745,9 +755,18 @@ impl Motion {
             // Opposite one-report moves tolerate edge clamp, but do not imply a return to origin.
             self.pos = None;
             let t_send = Instant::now();
-            self.pace_to(io, 5)?;
-            io.move_rel(5, 0)?;
-            io.move_rel(-5, 0)?;
+            // Two tiny opposing reports in adjacent BLE events can leave the
+            // idle iOS cursor hidden. Separate them by at least one display
+            // refresh, and use a measured 4–10 pt excursion where available.
+            let measured = self.desktop_vectors && self.cfg.calibrated && !self.needs_recalibration
+                && self.cfg.gain_x.points.iter().any(|&(m, g)| m == 10. && (4.0..=10.0).contains(&(10. * g)));
+            let step = if measured { 10 } else { 5 };
+            self.pace_to(io, step)?;
+            io.move_rel(i32::from(step), 0)?;
+            if self.desktop_vectors {
+                std::thread::sleep(Duration::from_millis(24));
+            }
+            io.move_rel(-i32::from(step), 0)?;
             let send = t_send.elapsed();
             let completed = std::time::SystemTime::now();
             initial = fb.locate_stable(None, Some(completed))?;
@@ -816,7 +835,7 @@ impl Motion {
                                 && pos.dist(&last) <= 2.0 && target.dist(&last) <= 3.0
                         })
                         && evidence.live_agreement && !evidence.requires_motion_verification
-                        && evidence.confidence.is_some_and(|c| c >= 0.91)
+                        && fb.repeat_confirmed()
                         && evidence.frame_age_ms.is_some_and(|age| age <= 55.0);
                     if repeated || self.tuning.probe_can_be_skipped(&evidence) {
                         // Confident detection on a demonstrably live stream: no excursion needed.
@@ -845,8 +864,12 @@ impl Motion {
             let mut moved: Vec<(Axis, u8, f64, f64)> = Vec::new();
             let t_send = Instant::now();
             let (mut sent_x, mut sent_y, mut stage_step) = (0i32, 0i32, 0u8);
-            if let Some(plan) = self.diagonal(pos, target) {
-                // A mixed-axis observation cannot train either one-axis curve.
+            let single = if rep.corrections == 0 && !probe_used {
+                self.single_report(pos, target)
+            } else { None };
+            if let Some(plan) = single.or_else(|| self.diagonal(pos, target)) {
+                // Neither an interpolated single report nor a mixed-axis observation
+                // can train one of the measured one-axis calibration points.
                 self.pace_to(io, plan.step)?;
                 (sent_x, sent_y) = plan.counts;
                 io.move_rel(sent_x, sent_y)?;
@@ -898,7 +921,7 @@ impl Motion {
             // Firmware replies only after submitting every report and waiting its report gap.
             // Require evidence captured after the reply, not an agreeing mid-motion frame.
             let completed = std::time::SystemTime::now();
-            let mut located = fb.locate_stable(Some(expect), Some(completed))?;
+            let mut located = fb.locate_after_move(pos, expect, completed)?;
             let mut stage = observed_stage("move", fb);
             stage.send_ms = timing::ms(send);
             stage.step = Some(stage_step);

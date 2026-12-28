@@ -1,3 +1,4 @@
+// Modified by LumaPort: prefilter colours, skip exterior pixels and identify complete rings.
 //! Colour-ring pointer detection.
 //!
 //! With iOS *Settings > Accessibility > Pointer Control > Color* (a coloured border) and a larger
@@ -41,6 +42,9 @@ pub struct RingHit {
     pub x_px: f64,
     pub y_px: f64,
     pub score: f32,
+    /// Interior, directly measured ring with support all around the centre. Snapped
+    /// outlines, edge fits and recovered annuli never qualify for early arrival.
+    pub ordinary: bool,
     /// Background-recovered shape: never press without active motion verification.
     pub requires_motion_verification: bool,
     /// Measured outer radius, used only for active differential evidence.
@@ -65,6 +69,41 @@ fn hue_sat_val(p: &image::Rgb<u8>) -> (f64, f64, f64) {
         60.0 * ((r - g) / d + 4.0)
     };
     (h, if mx <= 1e-9 { 0.0 } else { d / mx }, mx)
+}
+
+/// Cheap necessary conditions. The original HSV calculation decides acceptance,
+/// including exact threshold ties and custom hue ranges.
+struct ColourFilter<'a> {
+    ring: &'a RingColor,
+    red_only: bool,
+    min_value: u8,
+    min_chroma: [u8; 256],
+}
+
+impl<'a> ColourFilter<'a> {
+    fn new(ring: &'a RingColor) -> Self {
+        let [lo, hi] = ring.hue_deg;
+        Self {
+            ring,
+            // Every hue in 300°..360° or 0°..60° has red as a maximal channel.
+            red_only: lo >= 300.0 && hi <= 60.0,
+            min_value: (ring.min_val * 255.0).floor() as u8,
+            // Round down so a borderline pixel still reaches the precise HSV comparison.
+            min_chroma: std::array::from_fn(|v| (v as f64 * ring.min_sat).floor() as u8),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, &[r, g, b]: &[u8; 3]) -> bool {
+        let max = r.max(g).max(b);
+        if max < self.min_value || (self.red_only && r != max)
+            || max - r.min(g).min(b) < self.min_chroma[max as usize]
+        {
+            return false;
+        }
+        let (h, s, v) = hue_sat_val(&image::Rgb([r, g, b]));
+        s >= self.ring.min_sat && v >= self.ring.min_val && self.ring.hue_ok(h)
+    }
 }
 
 /// Why a connected component was not accepted as the pointer ring.
@@ -161,21 +200,10 @@ impl RingColor {
         let (w, h) = (img.width() as usize, img.height() as usize);
         let ppp = map.px_per_pt();
         let mut mask = vec![false; w * h];
-        let min_v_u8 = (self.min_val * 255.0).floor().max(0.0) as u8;
+        let filter = ColourFilter::new(self);
         let mut mask_px = 0usize;
-        for (slot, rgb) in mask.iter_mut().zip(img.as_raw().chunks_exact(3)) {
-            let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
-            let mx = r.max(g).max(b);
-            if mx < min_v_u8 {
-                continue;
-            }
-            let mn = r.min(g).min(b);
-            let d = mx - mn;
-            if d == 0 && self.min_sat > 0.0 {
-                continue;
-            }
-            let (hh, s, v) = hue_sat_val(&image::Rgb([r, g, b]));
-            if s >= self.min_sat && v >= self.min_val && self.hue_ok(hh) {
+        for (slot, rgb) in mask.iter_mut().zip(img.as_raw().as_chunks::<3>().0) {
+            if filter.matches(rgb) {
                 *slot = true;
                 mask_px += 1;
             }
@@ -204,17 +232,17 @@ impl RingColor {
         }
         let d_px = self.outer_diameter_pt * ppp;
         let (dmin, dmax) = (d_px * (1.0 - self.size_tol), d_px * (1.0 + self.size_tol));
-        let mut seen = vec![false; w * h];
         let mut out = Vec::new();
         let mut snapped = Vec::new();
         let mut stack = Vec::new();
         for sy in 0..h {
             for sx in 0..w {
                 let i = sy * w + sx;
-                if !dil[i] || seen[i] {
+                if !dil[i] {
                     continue;
                 }
-                seen[i] = true;
+                // Clearing enqueued pixels preserves the original mask for measurements.
+                dil[i] = false;
                 stack.push((sx, sy));
                 let mut pts: Vec<(usize, usize)> = Vec::new();
                 while let Some((x, y)) = stack.pop() {
@@ -228,8 +256,8 @@ impl RingColor {
                                 continue;
                             }
                             let j = ny as usize * w + nx as usize;
-                            if dil[j] && !seen[j] {
-                                seen[j] = true;
+                            if dil[j] {
+                                dil[j] = false;
                                 stack.push((nx as usize, ny as usize));
                             }
                         }
@@ -256,11 +284,12 @@ impl RingColor {
                 // A ring touching the screen edge may be cut off, and the bounding box of a cut-off
                 // ring is biased towards the inside (even when its size still passes the check
                 // below): fit the visible arc instead. Interior rings never take this path.
-                if bw <= dmax && bh <= dmax && touches_edge(&map.content, x0, x1, y0, y1) {
+                let at_edge = touches_edge(&map.content, x0, x1, y0, y1);
+                if bw <= dmax && bh <= dmax && at_edge {
                     if let Some((fx, fy, score)) = self.fit_clipped(&pts, map) {
                         let (xp, yp) = map.px_to_pt(fx, fy);
                         if !exclude_pt.iter().any(|r| xp >= r[0] && xp <= r[2] && yp >= r[1] && yp <= r[3]) {
-                            out.push(RingHit { x_px: fx, y_px: fy, score, requires_motion_verification: false, outer_radius_px: d_px / 2.0, clipped: bw.min(bh) < 0.95 * d_px });
+                            out.push(RingHit { x_px: fx, y_px: fy, score, ordinary: false, requires_motion_verification: false, outer_radius_px: d_px / 2.0, clipped: bw.min(bh) < 0.95 * d_px });
                         } else {
                             rej("excluded", "edge-clipped ring inside an exclusion rectangle".into());
                         }
@@ -351,6 +380,7 @@ impl RingColor {
                                 x_px: cx,
                                 y_px: cy,
                                 score: (border_ratio * 0.88).clamp(0.0, 0.9) as f32,
+                                ordinary: false,
                                 requires_motion_verification: false,
                                 outer_radius_px: bw.max(bh) / 2.0,
                                 clipped: false,
@@ -398,7 +428,20 @@ impl RingColor {
                     rej("excluded", "inside an exclusion rectangle".into());
                     continue;
                 }
-                out.push(RingHit { x_px: cx, y_px: cy, score: circ.clamp(0.0, 1.0) as f32, requires_motion_verification: false, outer_radius_px: bw.max(bh) / 2.0, clipped: false });
+                // Even an open arc can have a high circularity score. Require support in
+                // all 16 sectors for early arrival without changing normal detection.
+                let mut sectors = 0u16;
+                for &(x, y) in &pts {
+                    let angle = (y as f64 + 0.5 - cy).atan2(x as f64 + 0.5 - cx);
+                    let sector = (angle * (16.0 / std::f64::consts::TAU)).floor() as i32;
+                    sectors |= 1u16 << sector.rem_euclid(16);
+                    if sectors == u16::MAX { break; }
+                }
+                out.push(RingHit {
+                    x_px: cx, y_px: cy, score: circ.clamp(0.0, 1.0) as f32,
+                    ordinary: !at_edge && sectors == u16::MAX, requires_motion_verification: false,
+                    outer_radius_px: bw.max(bh) / 2.0, clipped: false,
+                });
             }
         }
         // Colour-connected scenery can merge into a ring's outside while its enclosed hole
@@ -476,13 +519,27 @@ impl RingColor {
         let thick = self.thickness_pt * ppp;
         let dmin = self.outer_diameter_pt * ppp * (1.0 - self.size_tol);
         let dmax = self.outer_diameter_pt * ppp * (1.0 + self.size_tol);
-        let mut seen = vec![false; mask.len()];
+        // Every pixel with a clear horizontal path to either edge is exterior.
+        // Skip those spans instead of flood-filling most of a sparse frame. A
+        // component reaching any skipped span is still open and must be rejected.
+        const VISITED: u8 = 1;
+        const EXTERIOR: u8 = 2;
+        let mut seen = vec![0u8; mask.len()];
+        for (row, state) in mask.chunks_exact(w).zip(seen.chunks_exact_mut(w)) {
+            if let Some(left) = row.iter().position(|&v| v) {
+                let right = row.iter().rposition(|&v| v).unwrap();
+                state[..left].fill(EXTERIOR);
+                state[right + 1..].fill(EXTERIOR);
+            } else {
+                state.fill(EXTERIOR);
+            }
+        }
         let mut stack = Vec::new();
         let mut hits = Vec::new();
         let mut fits = 0;
         for seed in 0..mask.len() {
-            if mask[seed] || seen[seed] { continue; }
-            seen[seed] = true;
+            if mask[seed] || seen[seed] != 0 { continue; }
+            seen[seed] = VISITED;
             stack.push(seed);
             let mut boundary = Vec::new();
             let mut area = 0usize;
@@ -496,7 +553,8 @@ impl RingColor {
                     if nx >= w || ny >= h { continue; }
                     let j = ny * w + nx;
                     if mask[j] { rim = true; }
-                    else if !seen[j] { seen[j] = true; stack.push(j); }
+                    else if seen[j] == EXTERIOR { edge = true; }
+                    else if seen[j] == 0 { seen[j] = VISITED; stack.push(j); }
                 }
                 // Bound memory even for a large background region.
                 if rim && boundary.len() <= (dmax * dmax) as usize {
@@ -567,7 +625,7 @@ impl RingColor {
             if supported < 60 || longest_gap > 3 || clean_outer < 56 { continue; }
             // Background recovery is weaker evidence than an isolated component. Keep it
             // below the normal strong-confidence threshold even for a geometrically exact fit.
-            hits.push(RingHit { x_px: cx, y_px: cy, score: (1.0 - residual / r).min(0.75) as f32, requires_motion_verification: true, outer_radius_px: outer, clipped: false });
+            hits.push(RingHit { x_px: cx, y_px: cy, score: (1.0 - residual / r).min(0.75) as f32, ordinary: false, requires_motion_verification: true, outer_radius_px: outer, clipped: false });
         }
         // No hint is available at this layer. Never let sort order choose between distinct
         // fallback annuli; callers must obtain a fresh, unambiguous observation instead.
@@ -764,6 +822,75 @@ mod diag_tests {
     const PALE: [u8; 3] = [200, 110, 110];
 
     #[test]
+    fn prefilter_preserves_hsv_thresholds_and_custom_hues() {
+        for ring in [
+            RingColor::default(),
+            RingColor::default().relaxed(),
+            RingColor { hue_deg: [300.0, 60.0], min_val: 0.0, min_sat: 0.0, ..Default::default() },
+            RingColor { hue_deg: [60.0, 300.0], min_val: 0.2, min_sat: 0.6, ..Default::default() },
+            RingColor { hue_deg: [200.0, 120.0], min_val: 0.0, min_sat: 1.0, ..Default::default() },
+        ] {
+            let filter = ColourFilter::new(&ring);
+            // Exercise all possible values and chromas, with ties and every dominant channel.
+            for hi in 0..=u8::MAX {
+                for lo in 0..=hi {
+                    let mid = lo + (hi - lo) / 2;
+                    for rgb in [[hi, mid, lo], [lo, hi, mid], [mid, lo, hi], [hi, hi, lo], [hi, lo, hi]] {
+                        let (h, s, v) = hue_sat_val(&image::Rgb(rgb));
+                        let expected = ring.hue_ok(h) && s >= ring.min_sat && v >= ring.min_val;
+                        assert_eq!(filter.matches(&rgb), expected, "{ring:?}, {rgb:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_hint_keeps_global_ambiguity_and_reports_the_same_miss() {
+        let (mut img, map) = frame();
+        let det = CursorDetector { ring: Some(RingColor::default()), ..Default::default() };
+        let (hit, unique, diag) = det.detect_live(&img, &map, None);
+        assert!(hit.is_none() && !unique);
+        assert_eq!(diag.unwrap().verdict(), "no_ring_coloured_pixels");
+
+        ring(&mut img, 200.0, 300.0, 21.0 * PPP, 3.5, RED);
+        let (hit, unique, diag) = det.detect_live(&img, &map, None);
+        assert!(hit.is_some() && unique);
+        assert_eq!(diag.unwrap().accepted, 1);
+
+        ring(&mut img, 300.0, 420.0, 21.0 * PPP, 3.5, RED);
+        let hint = Some(map.px_to_pt(300.0, 420.0));
+        let (hit, unique, diag) = det.detect_live(&img, &map, hint);
+        assert!(!unique);
+        assert_eq!(diag.unwrap().accepted, 2);
+        assert_eq!(hit, det.detect_opts(&img, &map, hint, None, false));
+        assert!((hit.unwrap().x_px - 300.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn live_arrival_excludes_open_arcs_and_snapped_outlines() {
+        let det = CursorDetector { ring: Some(RingColor::default()), ..Default::default() };
+        let (mut arc, map) = frame();
+        ring(&mut arc, 200.0, 300.0, 21.0 * PPP, 3.5, RED);
+        for y in 270..300 {
+            for x in 188..212 { arc.put_pixel(x, y, image::Rgb([0; 3])); }
+        }
+        let (hit, unique, _) = det.detect_live(&arc, &map, None);
+        assert!(hit.is_some() && !unique);
+
+        let (mut snapped, map) = frame();
+        for y in 200..240 {
+            for x in 100..200 {
+                if !(103..197).contains(&x) || !(203..237).contains(&y) {
+                    snapped.put_pixel(x, y, image::Rgb(RED));
+                }
+            }
+        }
+        let (hit, unique, _) = det.detect_live(&snapped, &map, None);
+        assert!(hit.is_some() && !unique);
+    }
+
+    #[test]
     fn diag_reports_found_and_agrees_with_find_all() {
         let (mut img, map) = frame();
         ring(&mut img, 200.0, 300.0, 21.0 * PPP, 3.5, RED);
@@ -891,6 +1018,7 @@ mod edge_tests {
         let m = map();
         let hits = RingColor::default().find_all(&frame(cx_pt, cy_pt, false), &m, &[]);
         let h = hits.first()?;
+        if h.clipped { assert!(!h.ordinary); }
         let (x, y) = m.px_to_pt(h.x_px, h.y_px);
         Some((x, y, h.clipped, h.score))
     }
@@ -1018,12 +1146,24 @@ mod contaminated_tests {
             assert_eq!(found.len(), 1, "{found:?}");
             assert!((found[0].x_px - 80.0).hypot(found[0].y_px - 90.0) < 0.5);
             assert!(!found[0].clipped);
+            assert!(!found[0].ordinary);
             assert!(found[0].requires_motion_verification);
             assert!(found[0].score <= 0.75);
             // The red tail makes the original component too wide; success is the fallback.
             let (_, d) = RingColor::default().find_all_diag(&img, &ScreenMap::full(&img, 240.0, 180.0), &[]);
             assert_eq!(d.reason_counts.get("size_out_of_range"), Some(&1));
         }
+    }
+
+    #[test]
+    fn exterior_row_spans_do_not_seal_a_one_pixel_opening() {
+        let bg = image::Rgb([235, 235, 240]);
+        let mut img = RgbImage::from_pixel(240, 180, bg);
+        attached(&mut img, 80, 90);
+        assert_eq!(hits(&img).len(), 1);
+        // The inner hole can now reach a blank row through this vertical slit.
+        for y in 72..80 { img.put_pixel(80, y, bg); }
+        assert!(hits(&img).is_empty());
     }
 
     #[test]

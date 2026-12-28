@@ -627,6 +627,13 @@ impl Session {
             }
             _ => None,
         };
+        // For a short BLE interval leave two connection events for button down.
+        // Unknown or slower links keep the 45 ms default. Explicit long presses
+        // have their own requested duration and never use this value.
+        self.actions.cfg.tap.hold_ms = reply
+            .ble_interval_ms()
+            .filter(|ms| matches!(self.route, Some(HidRoute::Ble(_))) && (7.5..22.5).contains(ms))
+            .map_or(45, |ms| (2.0 * ms).ceil().max(30.0) as u64);
         let m = &self.actions.motion().cfg;
         let mut status = json!(reply.fields);
         status["endpoint"] = json!(self.actions.endpoint());

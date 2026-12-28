@@ -25,3 +25,6 @@ The XIAO ESP32-S3 firmware comes from a separate [v0.4.1 release](https://github
 - Added an opt-in, calibrated two-axis move for compatible gains, bounded report lengths and interior targets. Kept separate axis moves for edges, uncertainty or non-beneficial combinations. Added simulated motion and timing tests.
 - Desktop long presses preserve the firmware's 1–2000 ms duration range. Button release failures retain their original error and are marked for the desktop to pause input and invalidate the connection.
 - The firmware image and the device command set are unchanged.
+- Combined short straight moves into one calibrated report when the predicted landing is within 1.5 points. The visual loop still measures the result before pressing.
+- Separated the two no-button wake reports and used a calibrated excursion where available. Wait for visible departure before correcting a delayed move.
+- Filtered ring colours before exact HSV checks, skipped known exterior pixels and shared one search between live tracking and diagnostics. Added complete-ring checks for two-frame arrival and recent repeat confirmation on session-bound streams. Initial pointer searches can wake a hidden pointer sooner. No movement is confirmed by a pre-movement picture.

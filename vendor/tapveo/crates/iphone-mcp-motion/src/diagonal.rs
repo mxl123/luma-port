@@ -1,3 +1,4 @@
+// Modified by LumaPort: calibrated single-report and diagonal plans.
 //! LumaPort desktop only. The board splits each axis independently at ±step.
 //! Acceleration can depend on the length of the resulting report vector, so
 //! simply merging two independent displacements can badly overshoot a tap.
@@ -10,6 +11,38 @@ pub(super) struct Move {
 }
 
 impl Motion {
+    /// A short straight leg normally uses 20-count reports. Use a single
+    /// calibrated report if it predicts a landing inside half the 3 pt goal.
+    /// The caller must still observe the actual position after the ACK.
+    pub(super) fn single_report(&self, from: Point, to: Point) -> Option<Move> {
+        if !self.desktop_vectors || !self.cfg.calibrated || self.needs_recalibration {
+            return None;
+        }
+        let s = self.cfg.screen;
+        if to.x.min(to.y).min(s.w - to.x).min(s.h - to.y) < 24. {
+            return None;
+        }
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        let horizontal = dy.abs() < 1.;
+        let (d, curve) = if horizontal { (dx, &self.cfg.gain_x) }
+            else if dx.abs() < 1. { (dy, &self.cfg.gain_y) }
+            else { return None };
+        if Self::step_for(d) != 20 || ![20., 40.].iter().all(|m| curve.points.iter().any(|p| p.0 == *m)) {
+            return None;
+        }
+        let (count, distance) = curve.counts_for(d, 40);
+        if !(21..=40).contains(&count.abs()) || curve.counts_for(d, 20).0.abs() <= 20 {
+            return None;
+        }
+        let (counts, predicted) = if horizontal {
+            ((count, 0), Point::new(from.x + distance, from.y))
+        } else {
+            ((0, count), Point::new(from.x, from.y + distance))
+        };
+        (predicted.dist(&to) <= self.cfg.eps_pt.min(1.5))
+            .then_some(Move { step: 40, counts, predicted })
+    }
+
     /// Only combine if the two acceleration models agree on a precise landing
     /// and the board submits fewer reports. Keep edge targeting, probes,
     /// calibration and approach nudges on the original one-axis path.
