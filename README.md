@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="https://github.com/mxl123/luma-port/releases/latest">Download</a> ·
   <a href="#connect-your-iphone">Quick start</a> ·
   <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">Automated builds</a> ·
   <a href="#connect-an-ai-client">MCP setup</a> ·
@@ -33,7 +34,7 @@ The interface and detailed guides are in Chinese. This guide pairs English instr
 
 ## Open the app
 
-Open a successful [Build LumaPort run on `main`](https://github.com/mxl123/luma-port/actions/workflows/build.yml?query=branch%3Amain) and download the ZIP for your computer under **Artifacts**. Sign in to GitHub to download build artifacts.
+Download the ZIP for your computer from the [latest GitHub Release](https://github.com/mxl123/luma-port/releases/latest). Under **Assets**, choose the file that matches your system. The two **Source code** archives are for developers.
 
 | Computer | ZIP filename ends in | Open after extraction |
 | --- | --- | --- |
@@ -41,7 +42,7 @@ Open a successful [Build LumaPort run on `main`](https://github.com/mxl123/luma-
 | macOS 12 or later, Apple silicon | `macOS-Apple-Silicon-arm64.zip` | `LumaPort.app` |
 | macOS 12 or later, Intel | `macOS-Intel-x86_64.zip` | `LumaPort.app` |
 
-Close the old window and extract the entire archive. Test builds may lack a publisher signature or Apple notarization. Verify the source and any supplied checksum before opening. The app runs without development tools. An existing board running Tapveo v0.4.1 needs no firmware update.
+Check your ZIP against `SHA256SUMS.txt` on the same release page. The Windows build is unsigned and the macOS builds use ad hoc signatures without Apple notarization. Close the old window, extract the entire archive and open the app. No development tools are required. An existing board running Tapveo v0.4.1 needs no firmware update.
 
 ## How it works
 

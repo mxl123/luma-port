@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="README.md">English</a> ·
+  <a href="https://github.com/mxl123/luma-port/releases/latest">下载</a> ·
   <a href="#第一次连接">快速开始</a> ·
   <a href="https://github.com/mxl123/luma-port/actions/workflows/build.yml">自动构建</a> ·
   <a href="#连接-ai-客户端">MCP 配置</a> ·
@@ -33,7 +34,7 @@ Windows 和 macOS 共用一套界面。连接和设置入口放在窗口标题�
 
 ## 打开应用
 
-登录 GitHub，在 [main 分支的自动构建](https://github.com/mxl123/luma-port/actions/workflows/build.yml?query=branch%3Amain)里打开一次成功的运行，从 **Artifacts** 下载对应的 ZIP。
+打开 [GitHub 最新发布页](https://github.com/mxl123/luma-port/releases/latest)，在 **Assets** 下下载与电脑匹配的 ZIP。标有 **Source code** 的两个压缩包供开发者使用。
 
 | 电脑 | ZIP 文件名后缀 | 解压后打开 |
 | --- | --- | --- |
@@ -41,7 +42,7 @@ Windows 和 macOS 共用一套界面。连接和设置入口放在窗口标题�
 | macOS 12 及以上，Apple 芯片 | `macOS-Apple-Silicon-arm64.zip` | `LumaPort.app` |
 | macOS 12 及以上，Intel 处理器 | `macOS-Intel-x86_64.zip` | `LumaPort.app` |
 
-先退出旧版，再完整解压。运行应用无需安装开发工具。测试包可能缺少发布者签名或 Apple 公证，请核对来源和校验值。升级到本版可继续使用已安装的 Tapveo v0.4.1 固件。请从[第一次连接](#第一次连接)开始，遇到卡顿可在「设置 → 连接诊断」查看每个环节的耗时。
+请用同一发布页的 `SHA256SUMS.txt` 核对下载文件。Windows 版未签名，macOS 版使用临时签名，未经 Apple 公证。关闭旧版窗口，完整解压后即可打开应用，无需安装开发工具。控制板可继续使用 Tapveo v0.4.1 固件。
 
 ## 工作原理
 

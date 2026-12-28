@@ -4,7 +4,7 @@
 
 ## 0.2.0 候选版交接
 
-已推送到 `feature/lumaport-responsive`。本轮仅保留测试构建，未发布 GitHub Release。桌面端继续使用 ESP32-S3 模拟键鼠。以下结果不能代替手机和控制板的实机验收。
+以下是 `feature/lumaport-responsive` 阶段的历史测试记录。该阶段仅生成候选包。后续的 Windows 真机测量见[点击延迟](performance.md#第二轮真机测试)。正式版下载和校验值见 [GitHub Releases](https://github.com/mxl123/luma-port/releases)。
 
 - [第 10 次构建](https://github.com/mxl123/luma-port/actions/runs/52071774770) 对应 [ddf238d](https://github.com/mxl123/luma-port/commit/ddf238d665c486f5793edd55555fbb02d2413c48)，包含离线测量页。交接时 Windows Server 2025 已通过 78 项默认测试、600 帧回放、解压启动、窗口命中、18 个 MCP 工具与正常退出检查。Windows x64 ZIP 的 SHA-256 为 `8b450612c46ad29e306aa5fcd1bcd2d9633c37906dbb4e0eec54134fd2569a53`。Mac 构建结果以该页为准。
 - [第 9 次构建](https://github.com/mxl123/luma-port/actions/runs/52070506240) 已在两个平台通过，桌面程序源码与第 10 次相同。两个截图客户端并发时，600 帧合成回放均追上最后一帧。两轮 Windows 从计划送帧到无窗口预览的 P95 分别为 6.02 和 10.01 ms。第 9 次 Intel Mac 为 120.24 ms，发送前额外等待 P95 为 111.36 ms，解码 P95 为 6.29 ms。各项分位数不可相加。本机 M1 Max 同参数四轮 P95 为 7.51 至 11.52 ms，含两轮 Rosetta。远端长等待的原因仍需复核。

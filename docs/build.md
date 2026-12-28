@@ -18,6 +18,8 @@
 
 Mac 上可在苹果菜单的「关于本机」中查看芯片或处理器。两个平台分别编译并运行本机测试，两个 macOS 应用包各自使用临时签名。发布到 GitHub Release 时，工作流检查三个 ZIP 的完整性，并附上 `SHA256SUMS.txt`。在三个文件所在目录，macOS 可运行 `shasum -a 256 -c SHA256SUMS.txt`。只下载一个文件时可单独计算其哈希，Windows 使用 `Get-FileHash -Algorithm SHA256 <文件名>`，macOS 使用 `shasum -a 256 <文件名>`。
 
+新建正式版 Release 时，工作流会优先采用对应版本的说明文件，例如 `docs/releases/v0.2.0.md`。文件不存在或为空时由 GitHub 生成说明。更新现有附件不会改写发布说明。
+
 ## 首次构建前
 
 在仓库根目录运行以下命令，macOS 上将 `python` 换成 `python3`。执行 Cargo 构建、Clippy 或测试前均需先准备固件。
