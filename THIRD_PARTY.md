@@ -1,6 +1,6 @@
 # 第三方组件与源码
 
-LumaPort 自有代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。下面列出随仓库提供的上游文件、构建时获取的组件及各自声明的许可证。完整的 Rust 依赖版本见 [Cargo.lock](Cargo.lock)，启用的功能见 [Cargo.toml](Cargo.toml)。
+LumaPort 自有代码采用 [MIT 许可证](LICENSE)。下面列出随仓库提供的上游文件、构建时获取的组件及各自声明的许可证。完整的 Rust 依赖版本见 [Cargo.lock](Cargo.lock)，启用的功能见 [Cargo.toml](Cargo.toml)。
 
 ## Tapveo 控制库与固件
 
@@ -10,7 +10,7 @@ LumaPort 自有代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。�
 
 ## 投屏和解码
 
-LumaPort 使用随仓库本地修改并打包在 `vendor/shairplay` 中的 [shairplay 0.13.0](https://crates.io/crates/shairplay/0.13.0) 接收视频（补充了旧版屏幕镜像 `POST /pair-setup-pin` 配对码认证、设备型号上报及自适应显示分辨率配置，0.2.0 将可选的型号绑定到对应视频连接并保留原有回调）。上游声明为 `LGPL-3.0-or-later`，仓库附有 [LGPL 第 3 版原文](licenses/LGPL-3.0.txt)和 [GPL 第 3 版原文](LICENSE)。
+LumaPort 使用随仓库本地修改并打包在 `vendor/shairplay` 中的 [shairplay 0.13.0](https://crates.io/crates/shairplay/0.13.0) 接收视频（补充了旧版屏幕镜像 `POST /pair-setup-pin` 配对码认证、设备型号上报及自适应显示分辨率配置，0.2.0 将可选的型号绑定到对应视频连接并保留原有回调）。上游声明为 `LGPL-3.0-or-later`，仓库附有 [LGPL 第 3 版原文](licenses/LGPL-3.0.txt)和 [GPL 第 3 版原文](licenses/GPL-3.0.txt)。
 
 为避免重编译桌面程序期间静止画面导致断流，本地还调整了[视频流读取超时](vendor/shairplay/src/raop/video_stream.rs)。收到首个完整视频数据包后，等待下一包首字节的上限为 10 分钟。首个视频数据包到达前的读取、未收完的包头及负载仍各有 30 秒超时。对端关闭连接或发生读取错误时立即结束。
 

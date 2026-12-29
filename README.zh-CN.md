@@ -16,7 +16,7 @@
   <a href="#连接-ai-客户端">MCP 配置</a> ·
   <a href="#点击延迟">点击延迟</a> ·
   <a href="#从源码运行">构建</a> ·
-  <a href="LICENSE">GPL-3.0-only</a>
+  <a href="LICENSE">MIT</a>
 </p>
 
 **LumaPort** 支持 Windows 和 macOS。查看画面和用 MCP 截图只需 iPhone 自带的「屏幕镜像」。把 **Seeed Studio XIAO ESP32-S3** 控制板接到电脑，就能在预览里点击、拖动、滚动和输入文字，手机可以全程无线连接。
@@ -155,4 +155,4 @@ cargo build --release --locked
 
 欢迎通过 [Issues](https://github.com/mxl123/luma-port/issues) 提交可复现的问题。请附系统和 iOS 版本、连接方式、定位模式及复现步骤，发送前去掉密钥和个人画面。贡献代码前请按[构建指南](docs/build.md)运行格式检查、Clippy 和测试。涉及延迟的改动请附测试条件，同时报告耗时和命中率。
 
-LumaPort 自有代码采用 **[GPL-3.0-only](LICENSE)**。项目使用 [Tapveo Core](https://github.com/tapveo/core) 的控制库和固件、[shairplay](https://github.com/metaneutrons/shairplay-rust) 的投屏功能及 [OpenH264](https://github.com/cisco/openh264) 等组件。第三方组件保留各自的许可证，版本、修改记录及上游来源见[第三方说明](THIRD_PARTY.md)。
+LumaPort 自有代码采用 **[MIT 许可证](LICENSE)**。项目使用 [Tapveo Core](https://github.com/tapveo/core) 的控制库和固件、[shairplay](https://github.com/metaneutrons/shairplay-rust) 的投屏功能及 [OpenH264](https://github.com/cisco/openh264) 等组件。第三方组件保留各自的许可证，版本、修改记录及上游来源见[第三方说明](THIRD_PARTY.md)。

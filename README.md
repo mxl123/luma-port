@@ -16,7 +16,7 @@
   <a href="#connect-an-ai-client">MCP setup</a> ·
   <a href="#click-latency">Click latency</a> ·
   <a href="#run-from-source">Build</a> ·
-  <a href="LICENSE">GPL-3.0-only</a>
+  <a href="LICENSE">MIT</a>
 </p>
 
 **LumaPort** is a Rust desktop app that receives AirPlay video from your iPhone. For screen viewing and MCP screenshots, all you need is the phone’s built-in Screen Mirroring. To click, drag, scroll or type, add a **Seeed Studio XIAO ESP32-S3** board. The phone can stay wireless.
@@ -161,4 +161,4 @@ The firmware script downloads [Tapveo v0.4.1](https://github.com/tapveo/core/rel
 
 Please report reproducible problems in [Issues](https://github.com/mxl123/luma-port/issues). Include your operating system and iOS versions, connection type, pointer mode and steps to reproduce. Remove credentials and personal screen content before posting. Before submitting code, run the formatting checks, Clippy and tests in the [build guide](docs/build.md). For latency changes, include your test conditions, timings and hit rate.
 
-LumaPort’s own code is licensed under **[GPL-3.0-only](LICENSE)**. The app uses control libraries and firmware from [Tapveo Core](https://github.com/tapveo/core), mirroring from [shairplay](https://github.com/metaneutrons/shairplay-rust) and video decoding from [OpenH264](https://github.com/cisco/openh264). Third-party components retain their own licenses. See [third-party notices](THIRD_PARTY.md) for versions, modifications and upstream sources.
+LumaPort’s own code is licensed under the **[MIT License](LICENSE)**. The app uses control libraries and firmware from [Tapveo Core](https://github.com/tapveo/core), mirroring from [shairplay](https://github.com/metaneutrons/shairplay-rust) and video decoding from [OpenH264](https://github.com/cisco/openh264). Third-party components retain their own licenses. See [third-party notices](THIRD_PARTY.md) for versions, modifications and upstream sources.

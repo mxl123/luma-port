@@ -77,7 +77,7 @@ def generate(targets, mingw):
         "to the accompanying files below. Identical texts are printed once.",
         "Where a package omits license files, see its declaration and source links.",
         "",
-        "LumaPort | GPL-3.0-only",
+        "LumaPort | MIT",
         "https://github.com/mxl123/luma-port",
     ]
     texts = {}
@@ -129,6 +129,8 @@ def generate(targets, mingw):
         root, paths = notices(package)
         if paths:
             attach(root, paths)
+            if name == "shairplay":
+                attach(ROOT, [ROOT / "licenses" / "GPL-3.0.txt"])
         else:
             lines.append("  No separate license text included in this crate.")
 
