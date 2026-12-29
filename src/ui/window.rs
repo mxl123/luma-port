@@ -70,10 +70,16 @@ pub(super) fn insets(ctx: &Context) -> (f32, f32) {
 }
 
 /// Returns true if a close was declined while updating the board.
-pub(super) fn titlebar(ui: &mut Ui, bar: Rect, actions: f32, _writing: bool) -> bool {
+pub(super) fn titlebar(
+    ui: &mut Ui,
+    bar: Rect,
+    actions: f32,
+    _writing: bool,
+    _labels: &Labels,
+) -> bool {
     #[cfg(windows)]
     if win32::custom(ui.ctx()) {
-        return win32::controls(ui, bar, actions, _writing);
+        return win32::controls(ui, bar, actions, _writing, _labels);
     }
     #[cfg(target_os = "macos")]
     if !ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {

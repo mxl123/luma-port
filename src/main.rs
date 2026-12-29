@@ -3,6 +3,7 @@
 mod board;
 mod bridge;
 mod control;
+mod i18n;
 #[cfg(test)]
 mod integration;
 mod mcp;

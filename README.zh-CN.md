@@ -25,12 +25,14 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/lumaport-dark.png">
-    <img src="docs/lumaport.png" width="860" alt="LumaPort 等待 iPhone 投屏，右上角提供连接 ESP32 和设置入口">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/lumaport-dark-zh-CN.png">
+    <img src="docs/lumaport-zh-CN.png" width="860" alt="LumaPort 等待 iPhone 投屏，设置面板中已选中简体中文">
   </picture>
 </p>
 
-Windows 和 macOS 共用一套界面。连接和设置入口放在窗口标题栏，点开后在侧栏操作。可查看 [Windows 操控界面](docs/lumaport-windows.png)和[配对、投屏与暂停动画](docs/lumaport-motion.mp4)。示例由 Windows 版在 Wine 下渲染，使用合成画面和测试数据。
+在右上角打开「**设置 → 语言**」（Settings → Language），可以切换简体中文和英文。切换立即生效，应用会记住选择。默认选项为「跟随系统」，中文系统显示简体中文，其他系统显示英文。界面语言不影响 iPhone 输入法。
+
+[Windows 操控界面](docs/lumaport-windows-zh-CN.png)和[配对、投屏与暂停动画](docs/lumaport-motion.mp4)使用模拟设备和测试画面。
 
 ## 打开应用
 

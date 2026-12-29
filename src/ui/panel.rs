@@ -7,7 +7,7 @@ impl Desktop {
             return;
         }
         if matches!(self.task, Some(Task::Flash | Task::Configure)) {
-            self.toast("正在写入控制板，请等待完成");
+            self.toast(msg::WRITING);
             return;
         }
         self.cancel_pointer();
@@ -17,6 +17,7 @@ impl Desktop {
     }
 
     pub(super) fn inspector(&mut self, ui: &mut Ui, current: Page) {
+        let t = self.labels();
         let c = colors(ui);
         let width = ui.available_width();
         ui.horizontal(|ui| {
@@ -25,14 +26,14 @@ impl Desktop {
                 width - 40.,
                 current,
                 &[
-                    (Page::Desk, "操控"),
-                    (Page::Settings, "设置"),
+                    (Page::Desk, t.controls),
+                    (Page::Settings, t.settings),
                     (Page::Mcp, "MCP"),
                 ],
             ) {
                 self.open_panel(Some(next));
             }
-            if icon_button(ui, Icon::Panel, "收起侧栏").clicked() {
+            if icon_button(ui, Icon::Panel, t.collapse_sidebar).clicked() {
                 self.open_panel(None);
             }
         });
@@ -90,19 +91,19 @@ impl Desktop {
             |ui| {
                 if let Some(task) = task {
                     ui.add(Spinner::new().size(14.).color(c.accent));
-                    note(ui, task.label());
+                    note(ui, task.label(t));
                 } else if let Some(item) = latest {
                     dot(ui, if item.ok { c.online } else { c.error });
                     let operation = match item.name {
-                        "pointer" => "手势",
-                        "calibrate" => "校准",
-                        "verify_pointer" => "验证指针",
-                        "scroll" => "滚动",
-                        "type" => "文字输入",
-                        "key" => "按键",
-                        "status" => "连接检查",
-                        "home_screen" => "回主屏幕",
-                        "pointer_home" => "指针归零",
+                        "pointer" => t.gesture,
+                        "calibrate" => t.calibration,
+                        "verify_pointer" => t.verify_pointer,
+                        "scroll" => t.scroll,
+                        "type" => t.type_text,
+                        "key" => t.key,
+                        "status" => t.status,
+                        "home_screen" => t.home_screen,
+                        "pointer_home" => t.home_pointer,
                         _ => item.name,
                     };
                     let title = if item.local {
@@ -121,16 +122,16 @@ impl Desktop {
                         )
                         .truncate(),
                     )
-                    .on_hover_text("从本机开始处理到操作返回。手势包含鼠标按住的时间。");
+                    .on_hover_text(t.elapsed_hint);
                 }
                 if self.device.is_none() {
                     return;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.hub.control.paused() {
-                        ui.colored_label(c.accent, "已暂停");
-                    } else if ui.available_width() > 79. {
-                        note(ui, "Esc  暂停操控");
+                        ui.colored_label(c.accent, t.paused);
+                    } else if note_width(ui, t.pause_shortcut) <= ui.available_width() {
+                        note(ui, t.pause_shortcut);
                     }
                 });
             },
@@ -138,14 +139,15 @@ impl Desktop {
     }
 
     fn ports(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         ui.horizontal(|ui| {
             let label = if self.board.port.is_empty() {
                 if self.board.scanning && self.board.ports.is_empty() {
-                    "正在查找 USB 设备"
+                    t.scanning
                 } else if self.board.ports.is_empty() {
-                    "未检测到 ESP32"
+                    t.no_esp
                 } else {
-                    "请选择控制板"
+                    t.pick_board
                 }
             } else {
                 &self.board.port
@@ -156,7 +158,7 @@ impl Desktop {
                 .selected_text(label)
                 .show_ui(ui, |ui| {
                     if self.board.ports.is_empty() {
-                        note(ui, "请用 USB 数据线接入控制板");
+                        note(ui, t.usb_cable);
                     }
                     for port in &self.board.ports {
                         if ui
@@ -168,12 +170,12 @@ impl Desktop {
                         }
                     }
                 });
-            if refresh(ui).clicked() {
+            if refresh(ui, t).clicked() {
                 self.scan();
             }
         });
         if self.bootloader() {
-            note(ui, "控制板处于下载模式，请在「设置」中刷写固件。");
+            note(ui, t.bootloader);
         }
     }
 
@@ -189,29 +191,26 @@ impl Desktop {
     }
 
     fn desk(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         let idle = self.task.is_none();
         let route = self.device.as_ref().and_then(|data| data["route"].as_str());
         if let Some(route @ ("ble" | "usb")) = route {
-            let status = if route == "ble" {
-                "蓝牙 HID"
-            } else {
-                "USB HID"
-            };
+            let status = if route == "ble" { t.ble_hid } else { "USB HID" };
             self.connected_desk(ui, status);
             return;
         }
         let status = if self.device.is_some() {
-            "等待手机配对"
+            t.pairing
         } else if self.prefs.reconnect.is_some() {
-            "自动重连中"
+            t.auto_reconnect
         } else if self.task == Some(Task::Connect) {
-            "连接中"
+            t.connecting
         } else {
-            "未连接"
+            t.disconnected
         };
-        section(ui, Icon::Board, "ESP32 控制板", status, false);
+        section(ui, Icon::Board, t.board, status, false);
         if self.device.is_some() {
-            note(ui, "请在 iPhone 蓝牙设置中配对，再检查连接。");
+            note(ui, t.pair_hint);
             self.board_details(ui);
             return;
         }
@@ -219,11 +218,11 @@ impl Desktop {
             note(
                 ui,
                 match target {
-                    Reconnect::Usb(_) => "等待上次连接的 USB 控制板，请检查数据线。",
-                    Reconnect::Wifi => "等待上次连接的 Wi-Fi 控制板，请检查网络。",
+                    Reconnect::Usb(_) => t.wait_usb,
+                    Reconnect::Wifi => t.wait_wifi,
                 },
             );
-            if ui.add_enabled(idle, Button::new("停止自动重连")).clicked() {
+            if ui.add_enabled(idle, Button::new(t.stop_retry)).clicked() {
                 self.forget_board();
             }
             return;
@@ -233,13 +232,13 @@ impl Desktop {
                 ui,
                 ui.available_width(),
                 self.wifi,
-                &[(false, "USB 串口"), (true, "Wi-Fi")],
+                &[(false, t.serial), (true, "Wi-Fi")],
             ) {
                 self.wifi = wifi;
             }
             let valid = if self.wifi {
-                field(ui, &mut self.board.address, "主机名或 IP 地址和端口", false);
-                field(ui, &mut self.board.key, "控制密钥", true);
+                field(ui, &mut self.board.address, t.address_hint, false);
+                field(ui, &mut self.board.key, t.control_key, true);
                 !self.board.address.trim().is_empty() && !self.board.key.is_empty()
             } else {
                 self.ports(ui);
@@ -247,63 +246,73 @@ impl Desktop {
             };
             if valid || self.wifi || !self.board.ports.is_empty() {
                 ui.add_enabled_ui(valid, |ui| {
-                    if primary(ui, "连接控制板").clicked() {
+                    if primary(ui, t.connect_board).clicked() {
                         self.connect();
                     }
                 });
             }
             if self.wifi && !valid {
-                note(ui, "首次使用，请在「设置」中通过 USB 配置 Wi-Fi。");
+                note(ui, t.wifi_setup);
             } else if !self.wifi && self.board.ports.is_empty() {
-                note(ui, "用 USB 数据线接入控制板，插入后自动检测。");
+                note(ui, t.plug_in);
             } else if valid {
-                note(ui, "下次启动时自动重连。手动断开后停止重连。");
+                note(ui, t.remember);
             }
         });
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
+        let t = self.labels();
+        ui.heading(t.language);
+        if let Some(language) = segments(
+            ui,
+            ui.available_width(),
+            self.prefs.language,
+            &[
+                (Language::System, t.system),
+                (Language::English, "English"),
+                (Language::Chinese, "简体中文"),
+            ],
+        ) {
+            self.prefs.language = language;
+            self.save();
+            ui.ctx().request_repaint();
+        }
+        rule(ui);
         let idle = self.task.is_none();
         let live = self.hub.video.latest().is_ok();
         let ready = self.can_input();
         let mode = self.display.mode();
         let (w, _, fps) = self.display.tier().spec();
-        let detail = if live {
-            format!("下次长边  {w} px")
-        } else {
-            format!("最高 {fps} fps")
-        };
-        section(ui, Icon::Sliders, "投屏画质", &detail, false);
+        let detail = if live { t.next_size(w) } else { t.max_fps(fps) };
+        section(ui, Icon::Sliders, t.video_quality, &detail, false);
         if let Some(next) = segments(
             ui,
             ui.available_width(),
             mode,
             &[
-                (QualityMode::Auto, "自动"),
-                (QualityMode::High, "高清"),
-                (QualityMode::Balanced, "均衡"),
-                (QualityMode::Smooth, "低延迟"),
+                (QualityMode::Auto, t.auto),
+                (QualityMode::High, t.high),
+                (QualityMode::Balanced, t.balanced),
+                (QualityMode::Smooth, t.smooth),
             ],
         ) {
             self.display.set_mode(next);
             self.prefs.quality = next;
             self.save();
             if live {
-                self.toast(format!("已选{}，重新投屏后生效", next.label()));
+                self.toast(msg::quality_changed(next));
             }
         }
         let model = match self.display.mode() {
-            QualityMode::Auto => format!(
-                "按画面流畅度选择画质，当前建议{}。",
-                self.display.tier().label()
-            ),
-            QualityMode::High => "优先保留文字和图像细节，长边最高 1920 px。".into(),
-            QualityMode::Balanced => "兼顾清晰度和流畅度，长边最高 1440 px。".into(),
-            QualityMode::Smooth => "减轻网络和解码负担，长边最高 1080 px。".into(),
+            QualityMode::Auto => t.recommended(t.tier(self.display.tier())),
+            QualityMode::High => t.high_hint.into(),
+            QualityMode::Balanced => t.balanced_hint.into(),
+            QualityMode::Smooth => t.smooth_hint.into(),
         };
         note(ui, model);
         ui.add_space(2.);
-        CollapsingHeader::new("设备尺寸与指针归零")
+        CollapsingHeader::new(t.sizing)
             .id_salt("sizing")
             .show(ui, |ui| {
                 ui.add_enabled_ui(idle, |ui| self.sizing(ui, ready));
@@ -313,14 +322,15 @@ impl Desktop {
     }
 
     fn typing_issue(&self) -> Option<String> {
+        let t = self.labels();
         if self.typing.is_empty() {
             return None;
         }
         if self.typing.chars().any(char::is_control) {
-            return Some("请只输入单行文字。".into());
+            return Some(t.single_line.into());
         }
         if let Err(error) = crate::control::validate_text(&self.typing) {
-            return Some(error.to_string());
+            return Some(msg::from_error(&error).text(self.prefs.language).to_owned());
         }
         if self.typing.is_ascii() {
             return None;
@@ -328,9 +338,9 @@ impl Desktop {
         if !crate::ocr::available() {
             return Some(
                 if cfg!(windows) {
-                    "请安装 Windows 简体中文文字识别语言包并重启应用。"
+                    t.ocr_install
                 } else {
-                    "此系统暂不支持中文输入。"
+                    t.no_chinese_input
                 }
                 .into(),
             );
@@ -341,12 +351,13 @@ impl Desktop {
             .latest()
             .is_ok_and(|f| !f.map(self.size).landscape())
         {
-            return Some("中文输入需要竖屏投屏，请先连接并确认镜像。".into());
+            return Some(t.chinese_portrait.into());
         }
         None
     }
 
     pub(super) fn text_input(&mut self, ui: &mut Ui, ready: bool) {
+        let t = self.labels();
         let mut issue = None;
         ui.horizontal(|ui| {
             // Enter accepts the local IME candidate. Only an explicit click
@@ -354,20 +365,25 @@ impl Desktop {
             let ime = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_))));
             let allow_enter = !ime && self.typing.is_ascii();
             let edit = TextEdit::singleline(&mut self.typing)
-                .return_key(allow_enter.then_some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)))
-                .hint_text("输入中文、英文或数字")
+                .return_key(
+                    allow_enter.then_some(KeyboardShortcut::new(Modifiers::NONE, Key::Enter)),
+                )
+                .hint_text(t.type_hint)
                 .margin(Margin::symmetric(9, 8))
                 .desired_width((ui.available_width() - 79.).max(60.));
             let response = ui
                 .add_enabled(ready && self.task != Some(Task::Type), edit)
-                .on_hover_text("先点选 iPhone 输入框。英文用英文键盘，按回车发送。中文用简体中文全拼，点「发送」。")
-                .on_disabled_hover_text("先连接并配对控制板，恢复操控后即可输入");
+                .on_hover_text(t.typing_help)
+                .on_disabled_hover_text(t.typing_disabled);
             issue = self.typing_issue();
-            let can_send = ready && self.task.is_none() && !self.typing.is_empty() && issue.is_none();
-            let enter = allow_enter && self.typing.is_ascii()
-                && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let can_send =
+                ready && self.task.is_none() && !self.typing.is_empty() && issue.is_none();
+            let enter = allow_enter
+                && self.typing.is_ascii()
+                && response.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter));
             let submit = ui
-                .add_enabled(can_send, Button::new("发送").min_size(vec2(52., 31.)))
+                .add_enabled(can_send, Button::new(t.send).min_size(vec2(52., 31.)))
                 .clicked();
             if self.refocus_text && self.task.is_none() {
                 self.refocus_text = false;
@@ -384,11 +400,11 @@ impl Desktop {
             ui.horizontal(|ui| {
                 ui.add(
                     ProgressBar::new(count as f32 / total as f32)
-                        .text(format!("已确认 {count} / {total}"))
+                        .text(t.confirmed(count, total))
                         .desired_width(ui.available_width() - 70.),
                 );
                 if ui
-                    .add_enabled(!self.hub.control.paused(), Button::new("停止"))
+                    .add_enabled(!self.hub.control.paused(), Button::new(t.stop))
                     .clicked()
                 {
                     self.pause(true);
@@ -397,26 +413,26 @@ impl Desktop {
         } else if let Some(reason) = issue {
             ui.colored_label(colors(ui).error, reason);
         } else if !self.typing.is_ascii() {
-            note(ui, "请点选 iPhone 输入框，切到简体中文全拼，保持候选可见。点「发送」输入单行文字，最多 128 个字符。");
+            note(ui, t.chinese_help);
         }
         if self.shortcut_keys && self.device.is_some() {
             ui.add_enabled_ui(ready && self.task.is_none(), |ui| {
                 if ui
                     .add_enabled(
                         self.hub.video.latest().is_ok(),
-                        Button::new("切换手机输入法").min_size(vec2(ui.available_width(), 30.)),
+                        Button::new(t.switch_keyboard).min_size(vec2(ui.available_width(), 30.)),
                     )
-                    .on_hover_text("向 iPhone 发送 Ctrl + 空格。请在投屏中确认已切到所需输入法。")
-                    .on_disabled_hover_text("先确认投屏、恢复操控，并等待当前操作结束。")
+                    .on_hover_text(t.switch_hint)
+                    .on_disabled_hover_text(t.switch_disabled)
                     .clicked()
                 {
                     self.action("key", json!({"combo":"ctrl+space"}));
                 }
                 for row in [
                     [
-                        ("回车", "enter"),
-                        ("退格", "backspace"),
-                        ("空格", "space"),
+                        (t.enter, "enter"),
+                        (t.backspace, "backspace"),
+                        (t.space, "space"),
                         ("Tab", "tab"),
                     ],
                     [("←", "left"), ("↑", "up"), ("↓", "down"), ("→", "right")],
@@ -426,7 +442,7 @@ impl Desktop {
                         for (title, combo) in row {
                             if ui
                                 .add(Button::new(title).min_size(vec2(w, 30.)))
-                                .on_hover_text(format!("发送按键 {combo}"))
+                                .on_hover_text(t.key_hint(combo))
                                 .clicked()
                             {
                                 self.action("key", json!({"combo":combo}));
@@ -439,18 +455,20 @@ impl Desktop {
     }
 
     fn sizing(&mut self, ui: &mut Ui, ready: bool) {
+        let t = self.labels();
         let current = self
             .detected_model
-            .as_deref()
+            .as_ref()
+            .map(|model| model.text(self.prefs.language))
             .filter(|_| !self.manual_size_override)
             .or_else(|| crate::control::preset_label(self.size.0, self.size.1))
-            .unwrap_or("自定义");
+            .unwrap_or(t.custom);
         note(
             ui,
             if self.manual_size_override {
-                "手动设置的竖屏坐标"
+                t.manual_size
             } else {
-                "自动识别竖屏坐标，可手动调整"
+                t.auto_size
             },
         );
         let mut picked = None;
@@ -466,7 +484,7 @@ impl Desktop {
                         .iter()
                         .any(|item| item.calibrated && (item.width, item.height) == size)
                     {
-                        "  已校准"
+                        t.calibrated_suffix
                     } else {
                         ""
                     };
@@ -486,13 +504,13 @@ impl Desktop {
         }
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(ready, Button::new("指针归零"))
-                .on_hover_text("移动到屏幕左上角")
+                .add_enabled(ready, Button::new(t.home_pointer))
+                .on_hover_text(t.home_pointer_hint)
                 .clicked()
             {
                 self.action("pointer_home", json!({}));
             }
-            if self.manual_size_override && ui.button("恢复自动识别").clicked() {
+            if self.manual_size_override && ui.button(t.reset_size).clicked() {
                 self.manual_size_override = false;
                 self.detected_model = None;
                 self.auto_sized_epoch = None;
@@ -500,95 +518,97 @@ impl Desktop {
         });
     }
     fn board_page(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         let c = colors(ui);
         if ui.available_height() < 560. {
             ui.spacing_mut().item_spacing.y = 7.;
         }
         ui.horizontal(|ui| {
             symbol(ui, Icon::Board, c.accent);
-            ui.heading("USB 控制板");
+            ui.heading(t.usb_board);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("连接诊断").clicked() {
+                if ui.button(t.diagnostics).clicked() {
                     self.show_diagnostics = true;
                 }
             });
         });
         if self.device.is_some() {
-            note(ui, "维护将断开当前操控连接。");
+            note(ui, t.maintenance_hint);
         }
         ui.add_enabled_ui(self.task.is_none(), |ui| {
             self.ports(ui);
             ui.add_enabled_ui(self.serial_ready(), |ui| {
-                if ui.button("读取状态").clicked() {
+                if ui.button(t.inspect).clicked() {
                     self.maintenance("inspect");
                 }
             });
             if let Some(info) = &self.board.info {
-                ui.label(format!("固件 {}    ·    Wi-Fi {}", info.version, info.wifi));
+                ui.label(t.firmware(&info.version, t.board_state(&info.wifi)));
                 if info.wifi == "backoff" {
-                    note(ui, "Wi-Fi 正在重试，请检查热点、密码和信号。");
+                    note(ui, t.wifi_backoff);
                 }
                 note(
                     ui,
                     format!(
                         "{}   ·   TCP {}",
-                        info.ip.as_deref().unwrap_or("暂无 IP"),
-                        info.tcp
+                        info.ip.as_deref().unwrap_or(t.no_ip),
+                        t.board_state(&info.tcp)
                     ),
                 );
             }
             ui.add_space(4.);
-            CollapsingHeader::new("Wi-Fi 配置").show(ui, |ui| {
-                field(ui, &mut self.board.ssid, "2.4 GHz 网络名称", false);
-                field(ui, &mut self.board.password, "Wi-Fi 密码", true);
-                ui.add_enabled_ui(self.serial_ready() && !self.board.ssid.is_empty(), |ui| {
-                    if primary(ui, "写入 Wi-Fi 配置")
-                        .on_hover_text("密码仅通过 USB 发送至控制板，控制密钥保存在本机。")
-                        .clicked()
-                    {
-                        self.maintenance("wifi");
+            CollapsingHeader::new(t.wifi_config)
+                .id_salt("wifi-config")
+                .show(ui, |ui| {
+                    field(ui, &mut self.board.ssid, t.ssid, false);
+                    field(ui, &mut self.board.password, t.password, true);
+                    ui.add_enabled_ui(self.serial_ready() && !self.board.ssid.is_empty(), |ui| {
+                        if primary(ui, t.write_wifi)
+                            .on_hover_text(t.write_wifi_hint)
+                            .clicked()
+                        {
+                            self.maintenance("wifi");
+                        }
+                    });
+                    if !self.prefs.board_key.is_empty() && ui.button(t.copy_key).clicked() {
+                        ui.ctx().copy_text(self.prefs.board_key.clone());
+                        self.toast(msg::KEY_COPIED);
                     }
                 });
-                if !self.prefs.board_key.is_empty() && ui.button("复制控制密钥").clicked() {
-                    ui.ctx().copy_text(self.prefs.board_key.clone());
-                    self.toast("已复制控制密钥");
-                }
-            });
-            let flash = CollapsingHeader::new("固件更新").show(ui, |ui| {
-                note(
-                    ui,
-                    format!(
-                        "Tapveo v{}   ·   Seeed XIAO ESP32-S3",
-                        board::FIRMWARE_VERSION
-                    ),
-                );
-                ui.add_enabled_ui(!self.board.port.is_empty(), |ui| {
-                    if self.board.confirm {
-                        ui.colored_label(
-                            c.error,
-                            "将改写启动程序、分区表和系统。请先备份，更新中勿拔线或退出。",
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.button("取消").clicked() {
-                                self.board.confirm = false;
-                            }
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("确认型号并刷写").color(Color32::WHITE),
+            let flash = CollapsingHeader::new(t.firmware_update)
+                .id_salt("firmware-update")
+                .show(ui, |ui| {
+                    note(
+                        ui,
+                        format!(
+                            "Tapveo v{}   ·   Seeed XIAO ESP32-S3",
+                            board::FIRMWARE_VERSION
+                        ),
+                    );
+                    ui.add_enabled_ui(!self.board.port.is_empty(), |ui| {
+                        if self.board.confirm {
+                            ui.colored_label(c.error, t.flash_warning);
+                            ui.horizontal(|ui| {
+                                if ui.button(t.cancel).clicked() {
+                                    self.board.confirm = false;
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(t.confirm_flash).color(Color32::WHITE),
+                                        )
+                                        .fill(RED),
                                     )
-                                    .fill(RED),
-                                )
-                                .clicked()
-                            {
-                                self.maintenance("flash");
-                            }
-                        });
-                    } else if ui.button("刷写内置固件").clicked() {
-                        self.board.confirm = true;
-                    }
+                                    .clicked()
+                                {
+                                    self.maintenance("flash");
+                                }
+                            });
+                        } else if ui.button(t.flash).clicked() {
+                            self.board.confirm = true;
+                        }
+                    });
                 });
-            });
             if flash.body_returned.is_none() {
                 self.board.confirm = false;
             }
@@ -599,15 +619,16 @@ impl Desktop {
     }
 
     fn endpoint(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         let c = colors(ui);
         ui.horizontal(|ui| {
             symbol(ui, Icon::Terminal, c.accent);
-            ui.heading("本机 MCP");
+            ui.heading(t.local_mcp);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, color) = match self.server {
-                    Some(Ok(_)) => ("在线", c.online),
-                    Some(Err(_)) => ("离线", c.error),
-                    None => ("启动中", c.secondary),
+                    Some(Ok(_)) => (t.online, c.online),
+                    Some(Err(_)) => (t.offline, c.error),
+                    None => (t.starting, c.secondary),
                 };
                 note(ui, label);
                 dot(ui, color);
@@ -620,21 +641,21 @@ impl Desktop {
                     ui.monospace(address);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .button("复制地址")
-                            .on_hover_text("复制含访问密钥的完整地址")
+                            .button(t.copy_url)
+                            .on_hover_text(t.copy_url_hint)
                             .clicked()
                         {
                             ui.ctx().copy_text(self.prefs.url());
-                            self.toast("已复制地址，含密钥，请勿分享");
+                            self.toast(msg::URL_COPIED);
                         }
                     });
                 });
             }
-            Some(Err(e)) => {
-                ui.colored_label(c.error, format!("监听失败。{e}"));
+            Some(Err(_)) => {
+                ui.colored_label(c.error, msg::LISTEN_FAILED.text(self.prefs.language));
                 ui.horizontal(|ui| {
                     ui.add(DragValue::new(&mut self.prefs.port).range(1025..=65535));
-                    if ui.button("重试").clicked() {
+                    if ui.button(t.retry).clicked() {
                         self.save();
                         self.start_mcp();
                     }
@@ -645,13 +666,14 @@ impl Desktop {
     }
 
     fn mcp_page(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         self.endpoint(ui);
-        note(ui, "地址含访问密钥，仅供本机使用。");
+        note(ui, t.url_private);
         ui.add_enabled_ui(matches!(self.server, Some(Ok(_))), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
                 if ui
-                    .add(Button::new("复制 JSON").min_size(vec2(width, 30.)))
+                    .add(Button::new(t.copy_json).min_size(vec2(width, 30.)))
                     .clicked()
                 {
                     ui.ctx().copy_text(
@@ -660,26 +682,27 @@ impl Desktop {
                         )
                         .unwrap(),
                     );
-                    self.toast("已复制 JSON 配置");
+                    self.toast(msg::JSON_COPIED);
                 }
                 if ui
-                    .add(Button::new("复制 Codex TOML").min_size(vec2(width, 30.)))
+                    .add(Button::new(t.copy_toml).min_size(vec2(width, 30.)))
+                    .on_hover_text("Codex TOML")
                     .clicked()
                 {
                     ui.ctx().copy_text(format!(
                         "[mcp_servers.lumaport]\nurl = \"{}\"\n",
                         self.prefs.url()
                     ));
-                    self.toast("已复制 Codex 配置");
+                    self.toast(msg::TOML_COPIED);
                 }
             });
         });
         rule(ui);
-        ui.heading("点击定位");
+        ui.heading(t.targeting);
         let mut enabled = self.hub.control.mcp_estimates_allowed();
         ui.add_enabled_ui(self.fast_available() || enabled, |ui| {
             ui.horizontal(|ui| {
-                let label = "允许本次投屏使用快速估算";
+                let label = t.allow_fast;
                 let grant = ui.checkbox(&mut enabled, "");
                 grant.widget_info(|| {
                     WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), enabled, label)
@@ -687,7 +710,7 @@ impl Desktop {
                 ui.label(label);
                 if grant.changed() {
                     if let Err(e) = self.hub.control.allow_mcp_estimates(enabled) {
-                        self.toast(e.to_string());
+                        self.toast(msg::from_error(&e));
                     }
                 }
             });
@@ -695,13 +718,13 @@ impl Desktop {
         note(
             ui,
             if enabled {
-                "客户端需指定 fast=true。快速点击可能偏移，仅用于低风险的大按钮。"
+                t.fast_enabled
             } else {
-                "竖屏校准后可启用。暂停或重连后恢复视觉校正。"
+                t.fast_disabled
             },
         );
         rule(ui);
-        section(ui, Icon::Clock, "调用记录", "最近 12 次", false);
+        section(ui, Icon::Clock, t.history, t.last_twelve, false);
         let history: Vec<_> = self
             .hub
             .activity
@@ -711,7 +734,7 @@ impl Desktop {
             .take(12)
             .collect();
         if history.is_empty() {
-            note(ui, "接入后显示工具名称和耗时，不保存输入内容。");
+            note(ui, t.history_empty);
         }
         for item in history {
             ui.horizontal(|ui| {
@@ -723,7 +746,7 @@ impl Desktop {
                         ui,
                         format!(
                             "{}{:.1} ms",
-                            if item.ok { "" } else { "失败  " },
+                            if item.ok { "" } else { t.failed },
                             item.duration.as_secs_f64() * 1000.
                         ),
                     )

@@ -121,14 +121,25 @@ def mac_bundle(target, root, signer, arch):
     resources = contents / "Resources"
     resources.mkdir()
     shutil.copyfile(ROOT / "assets/brand/LumaPort.icns", resources / "LumaPort.icns")
+    # macOS displays this prompt outside the app in the user's system language.
+    network_usage = {
+        "en": "LumaPort uses the local network for iPhone screen mirroring and ESP32 board connections.",
+        "zh-Hans": "在局域网发现并接收 iPhone 屏幕镜像，连接 ESP32 控制板。",
+    }
+    for language, message in network_usage.items():
+        folder = resources / f"{language}.lproj"
+        folder.mkdir()
+        (folder / "InfoPlist.strings").write_text(
+            f'"NSLocalNetworkUsageDescription" = "{message}";\n', encoding="utf-16")
     (contents / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleName": "LumaPort", "CFBundleExecutable": "LumaPort",
         "CFBundlePackageType": "APPL", "CFBundleIdentifier": "app.lumaport.desktop",
-        "CFBundleIconFile": "LumaPort.icns", "CFBundleDevelopmentRegion": "zh_CN",
+        "CFBundleIconFile": "LumaPort.icns", "CFBundleDevelopmentRegion": "en",
+        "CFBundleLocalizations": list(network_usage),
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleVersion": VERSION, "CFBundleShortVersionString": VERSION,
         "LSMinimumSystemVersion": "12.0", "NSHighResolutionCapable": True,
-        "NSLocalNetworkUsageDescription": "在局域网发现并接收 iPhone 屏幕镜像，连接 ESP32 控制板。",
+        "NSLocalNetworkUsageDescription": network_usage["en"],
         "NSBonjourServices": ["_airplay._tcp", "_raop._tcp"],
     }))
     if signer:

@@ -26,28 +26,28 @@ pub(super) enum Task {
 }
 
 impl Task {
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn label(self, t: &Labels) -> &'static str {
         match self {
-            Self::CheckRoute => "正在等待配对",
-            Self::Connect => "正在连接",
-            Self::Reconnect => "正在自动重连",
-            Self::Disconnect => "正在释放连接",
-            Self::AutoCalibrate => "正在自动校准指针",
-            Self::Calibrate => "正在校准指针",
-            Self::VerifyPointer => "正在验证指针",
-            Self::Scroll => "正在滚动",
-            Self::AutoSize => "正在自动适配设备",
-            Self::Size => "正在切换分辨率",
-            Self::Flash => "正在更新固件，请勿拔线",
-            Self::Configure => "正在配置网络",
-            Self::Inspect => "正在读取设备",
-            Self::Gesture => "正在操控",
-            Self::Status => "正在检查连接",
-            Self::Type => "正在输入",
-            Self::Key => "正在发送按键",
-            Self::HomePointer => "正在归零",
-            Self::HomeScreen => "正在返回主屏幕",
-            Self::Other => "正在执行",
+            Self::CheckRoute => t.waiting_pair,
+            Self::Connect => t.linking,
+            Self::Reconnect => t.retrying,
+            Self::Disconnect => t.disconnecting,
+            Self::AutoCalibrate => t.auto_calibrating,
+            Self::Calibrate => t.calibrating,
+            Self::VerifyPointer => t.verifying,
+            Self::Scroll => t.scrolling,
+            Self::AutoSize => t.detecting,
+            Self::Size => t.resizing,
+            Self::Flash => t.flashing,
+            Self::Configure => t.configuring,
+            Self::Inspect => t.reading,
+            Self::Gesture => t.controlling,
+            Self::Status => t.checking_link,
+            Self::Type => t.typing,
+            Self::Key => t.sending_key,
+            Self::HomePointer => t.homing,
+            Self::HomeScreen => t.going_home,
+            Self::Other => t.working,
         }
     }
 }
@@ -155,12 +155,9 @@ impl Desktop {
             if connected {
                 Ok(Outcome::Connected(val, size))
             } else if automatic {
-                Ok(Outcome::Done(String::new()))
+                Ok(Outcome::Done)
             } else {
-                Ok(Outcome::Done(format!(
-                    "已切换坐标尺寸为 {} × {}",
-                    size.0, size.1
-                )))
+                Ok(Outcome::Notice(msg::size_changed(size)))
             }
         });
     }
@@ -221,7 +218,7 @@ impl Desktop {
                 .type_with_progress(&text, epoch, |count| ack.store(count, Ordering::Release));
             hub.record(true, "type", start.elapsed(), result.is_ok());
             result?;
-            Ok(Outcome::Done(String::new()))
+            Ok(Outcome::Done)
         });
     }
 
@@ -263,7 +260,7 @@ impl Desktop {
                     hub.size(),
                 ));
             }
-            Ok(Outcome::Done(String::new()))
+            Ok(Outcome::Done)
         });
     }
 
@@ -288,7 +285,7 @@ impl Desktop {
                 self.board.progress = Some(progress.clone());
                 self.job(Task::Flash, move || {
                     c.disconnect()?;
-                    Ok(Outcome::Done(board::flash(&port, move |v| {
+                    Ok(Outcome::Notice(board::flash(&port, move |v| {
                         progress.store(v, Ordering::Relaxed)
                     })?))
                 });
@@ -300,14 +297,14 @@ impl Desktop {
                 let persisted = self
                     .writer
                     .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("请先修复本机设置文件"))
+                    .ok_or_else(|| anyhow::anyhow!(msg::REPAIR_SETTINGS))
                     .and_then(|writer| writer.save_with_receipt(&self.prefs));
                 let receipt = match persisted {
                     Ok(receipt) => receipt,
-                    Err(e) => {
+                    Err(_) => {
                         self.device = previous;
                         self.route_check = previous_check;
-                        self.error = Some(format!("控制密钥保存失败。{e}"));
+                        self.error = Some(msg::KEY_NOT_SAVED);
                         return;
                     }
                 };
@@ -321,8 +318,8 @@ impl Desktop {
                     c.disconnect()?;
                     receipt
                         .recv()
-                        .context("设置写入任务已停止")?
-                        .context("控制密钥保存失败，未写入控制板")?;
+                        .context(msg::SETTINGS_STOPPED)?
+                        .context(msg::KEY_NOT_SAVED)?;
                     Ok(Outcome::Board(board::configure_wifi(
                         &port, &ssid, &pass, &key,
                     )?))
@@ -352,28 +349,14 @@ impl Desktop {
 
     pub(super) fn handle_job_error(&mut self, prior: Option<Task>, error: &anyhow::Error) {
         use iphone_mcp_link::LinkError;
-        if prior == Some(Task::Type) {
-            // The control layer supplies fixed Chinese messages. Never show
-            // raw board replies, recognized text or submitted keys.
-            let top = error.to_string();
-            if top.starts_with("中文输入") {
-                // Desktop reports confirmed / total after draining the prefix.
-                let reason = if self.text_progress().0 > 0 {
-                    top.split_once("。已确认 ").map_or(top.as_str(), |(s, _)| s)
-                } else {
-                    top.as_str()
-                };
-                self.error = Some(format!(
-                    "{}。",
-                    short_message(reason).trim_end_matches('。')
-                ));
-                return;
-            }
+        if let Some(input) = error.downcast_ref::<crate::control::InterruptedInput>() {
+            self.error = Some(input.reason.clone());
+            return;
         }
         let lower = format!("{error:#}").to_ascii_lowercase();
         let has = |patterns: &[&str]| patterns.iter().any(|s| lower.contains(s));
         let message = if has(&["无法确认按键已松开"]) {
-            "未确认鼠标松开。请立即检查手机，必要时断开控制板并重新连接。"
+            msg::RELEASE_UNCONFIRMED
         } else if has(&["已取消手势", "safety_hold", "拖动已回到起点"]) {
             // Pointer exit and deliberate pauses are expected cancellations.
             return;
@@ -383,7 +366,7 @@ impl Desktop {
                 self.route_check = Some(Instant::now());
                 self.input.fast_reset();
             }
-            "手机尚未连接控制板。请在 iPhone 蓝牙设置中完成配对。"
+            msg::PAIR_REQUIRED
         } else if has(&[
             "auth_required",
             "unauthorized",
@@ -392,7 +375,7 @@ impl Desktop {
             "auth_failed",
             "invalid token",
         ]) {
-            "控制密钥验证失败。请检查地址和密钥，或通过 USB 重新配置 Wi-Fi。"
+            msg::KEY_REJECTED
         } else if has(&[
             "pointer not found",
             "cursor not found",
@@ -400,44 +383,39 @@ impl Desktop {
             "no pointer",
             "weak pointer",
         ]) {
-            "未找到可靠的指针。请开启辅助触控，将指针设为红色，然后重新校准。"
+            msg::POINTER_LOST
         } else if has(&["投屏画面过期", "镜像画面过旧"]) {
-            "画面已停止更新，未发送按下操作。请在手机上滑动，确认预览同步后再试。"
+            msg::STALE_FRAME
         } else if has(&["busy:"]) {
-            "控制板正在执行其他操作。请等待完成后再试。"
+            msg::BOARD_BUSY
+        } else if let Some(message) = msg::diagnostic(error) {
+            message
         } else if has(&["timeout", "timed out", "超时"]) {
-            "控制板应答超时。请先检查手机上的执行结果，避免重复操作。"
+            msg::BOARD_TIMEOUT
         } else if matches!(
             error.downcast_ref::<LinkError>(),
             Some(LinkError::Io { .. } | LinkError::NotConnected(_))
         ) {
             if prior == Some(Task::Connect) {
-                "控制板连接失败。请检查 USB 数据线、串口占用或 Wi-Fi 地址。"
+                msg::CONNECT_FAILED
             } else if self.prefs.reconnect.is_some() {
                 self.clear_device();
-                "已失去控制板连接。请先核对手机上的执行结果，避免重复操作。"
+                msg::LOST_RETRY
             } else {
                 self.clear_device();
-                "已失去控制板连接。请检查数据线或网络并重新连接。"
+                msg::LOST
             }
         } else if prior == Some(Task::Type) {
-            "文字输入未完成。请检查手机输入法和已输入的内容，再发送剩余部分。"
+            msg::TYPE_FAILED
         } else if let Some(LinkError::Device { .. }) = error.downcast_ref::<LinkError>() {
-            "控制板拒绝了操作。请检查蓝牙配对和固件版本。"
+            msg::REJECTED
         } else {
-            // Prefer our localized context to raw endpoint, OS and protocol details.
-            let top = error.to_string();
-            if top.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-                let clean = top.trim_start_matches("bad command: ");
-                self.error = Some(short_message(clean));
-                return;
-            }
-            "操作未完成。请检查投屏画面、控制板连接和指针校准。"
+            msg::FAILED
         };
         if prior == Some(Task::AutoCalibrate) && self.device.is_some() {
-            self.auto_cal_note = Some(message.into());
+            self.auto_cal_note = Some(message);
         } else {
-            self.error = Some(message.into());
+            self.error = Some(message);
         }
     }
 }
@@ -446,9 +424,9 @@ pub(super) fn short_message(value: &str) -> String {
     let mut clean: String = value
         .chars()
         .filter(|c| !c.is_control())
-        .take(150)
+        .take(240)
         .collect();
-    if value.chars().count() > 150 {
+    if value.chars().count() > 240 {
         clean.push('…');
     }
     clean

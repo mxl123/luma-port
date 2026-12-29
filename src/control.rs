@@ -4,7 +4,8 @@
 
 mod chinese;
 mod frames;
-pub use chinese::validate_text;
+use crate::i18n::msg;
+pub use chinese::{validate_text, InterruptedInput};
 mod gesture;
 mod verification;
 pub use gesture::Gesture;
@@ -43,14 +44,8 @@ impl Link {
             Self::Serial(port) => crate::board::open_usb(&port, None),
             Self::KnownUsb(target) => crate::board::open_usb(&target.port, Some(&target)),
             Self::Tcp { address, token } => {
-                ensure!(
-                    !address.trim().is_empty(),
-                    "请输入 ESP32 的主机名或 IP 地址"
-                );
-                ensure!(
-                    !token.is_empty() && token.len() <= 128,
-                    "请填写设备的 Wi-Fi 控制令牌"
-                );
+                ensure!(!address.trim().is_empty(), msg::HOST);
+                ensure!(!token.is_empty() && token.len() <= 128, msg::TOKEN);
                 Ok((Client::tcp_with_token(address.trim(), Some(token)), None))
             }
         }
@@ -170,9 +165,9 @@ impl Control {
     fn try_lock(&self) -> Result<MutexGuard<'_, State>> {
         self.state.try_lock().map_err(|e| match e {
             std::sync::TryLockError::WouldBlock => {
-                anyhow!("busy: 控制板正在执行其他操作，请等待结果")
+                anyhow!(msg::BUSY)
             }
-            std::sync::TryLockError::Poisoned(_) => anyhow!("控制器异常，请重启应用"),
+            std::sync::TryLockError::Poisoned(_) => anyhow!(msg::CONTROL_FAILED),
         })
     }
 
@@ -199,17 +194,17 @@ impl Control {
         }
         let state = self.try_lock()?;
         let epoch = self.input_epoch();
-        let session = state.session.as_ref().context("请先连接控制板")?;
-        ensure!(session.route.is_some(), "请先连接手机与控制板");
+        let session = state.session.as_ref().context(msg::LINK_BOARD)?;
+        ensure!(session.route.is_some(), msg::LINK_PHONE);
         let m = &session.actions.motion().cfg;
-        ensure!(m.calibrated, "请先校准指针");
+        ensure!(m.calibrated, msg::CALIBRATE_FIRST);
         let (image, _, _, stream) = (self.latest)()?;
         ensure!(
             epoch & 1 == 0
                 && (self.input_allowed)()
                 && !iphone_mcp_vision::ScreenMap::detect(&image, m.screen.w, m.screen.h)
                     .landscape(),
-            "请先确认竖屏投屏并恢复操控"
+            msg::RESUME_FIRST
         );
         *self.estimate_grant.lock().unwrap() = Some(InputSession {
             input_epoch: epoch,
@@ -235,10 +230,7 @@ impl Control {
     }
 
     fn refresh_status(&self, state: &mut State) -> Result<Value> {
-        let session = state
-            .session
-            .as_mut()
-            .context("未连接 ESP32，请先在应用中连接控制板")?;
+        let session = state.session.as_mut().context(msg::NO_ESP)?;
         let previous = session.route;
         let result = session.status(self.paused(), state.fast);
         if previous != session.route {
@@ -354,7 +346,7 @@ impl Control {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("控制器异常，请重启应用"))?;
+            .map_err(|_| anyhow!(msg::CONTROL_FAILED))?;
         if let Some(session) = &state.session {
             if session.actions.motion().cfg.calibrated {
                 let _ = profile::save(&self.dir, &session.actions.motion().cfg);
@@ -397,9 +389,7 @@ impl Control {
                 Some("status" | "release" | "releaseall")
             ) && !input_allowed()
             {
-                return Err(LinkError::BadCommand(
-                    "请在 LumaPort 窗口确认本次兼容投屏".into(),
-                ));
+                return Err(LinkError::BadCommand(msg::APPROVE.to_string()));
             }
             check
                 .before_send(line)
@@ -433,7 +423,7 @@ impl Control {
 
     pub fn call_at(&self, tool: &str, args: &Value, epoch: u64) -> Result<Value> {
         let command: Command =
-            serde_json::from_value(json!({(tool): args})).context("手机操控参数有误")?;
+            serde_json::from_value(json!({(tool): args})).context(msg::CONTROL_ARGS)?;
         if let Command::Type { text } = &command {
             if !text.is_ascii() {
                 return self.type_chinese(text, epoch, |_| {});
@@ -505,7 +495,7 @@ impl Control {
             );
             ensure!(
                 frame.at.elapsed() <= Duration::from_millis(1500),
-                "镜像画面过旧，请刷新画面或使用视觉校正"
+                msg::STALE
             );
         }
         let fast = state.fast || estimate;
@@ -513,11 +503,11 @@ impl Control {
         let screen = session.actions.motion().cfg.screen;
         ensure!(
             size == (screen.w as u32, screen.h as u32),
-            "坐标尺寸已变化，请重新截图"
+            msg::SIZE_CHANGED
         );
         ensure!(
             !estimate || session.actions.motion().cfg.calibrated,
-            "当前设备未校准"
+            msg::NOT_CALIBRATED
         );
         session
             .guard
@@ -542,11 +532,8 @@ impl Control {
     }
 
     fn admit<'a>(&self, state: &'a mut State, epoch: u64, fast: bool) -> Result<&'a mut Session> {
-        let session = state
-            .session
-            .as_mut()
-            .context("未连接 ESP32，请先在应用中连接控制板")?;
-        ensure!((self.input_allowed)(), "请在 LumaPort 窗口确认本次兼容投屏");
+        let session = state.session.as_mut().context(msg::NO_ESP)?;
+        ensure!((self.input_allowed)(), msg::APPROVE);
         ensure!(
             epoch & 1 == 0 && epoch == self.epoch.load(SeqCst),
             "safety_hold: 手机操控已暂停"
@@ -624,7 +611,7 @@ impl Session {
         };
         ensure!(
             matches!(reply.get("route"), Some("usb" | "ble" | "none")),
-            "控制板返回的状态与 Tapveo 固件不匹配"
+            msg::STATUS_MISMATCH
         );
         self.route = match reply.route() {
             "usb" => Some(HidRoute::Usb),
@@ -633,7 +620,7 @@ impl Session {
                     .get("ble_disc_n")
                     .map(str::parse)
                     .transpose()
-                    .context("控制板返回的状态与 Tapveo 固件不匹配")?;
+                    .context(msg::STATUS_MISMATCH)?;
                 Some(HidRoute::Ble(count))
             }
             _ => None,

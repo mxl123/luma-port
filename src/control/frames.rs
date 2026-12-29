@@ -1,3 +1,4 @@
+use crate::i18n::msg;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
@@ -115,32 +116,29 @@ impl Guard {
                 line == "move"
                     || line.starts_with("type ")
                     || matches!(line.as_bytes(), [b'k', b'e', b'y', b' ', b'1'..=b'9']),
-                "中文输入已中止"
+                msg::HAN_STOPPED
             );
         }
         let verifying = self.verifying.load(SeqCst);
         if verifying {
-            ensure!(matches!(verb, Some("move" | "pace")), "指针验证仅允许移动");
+            ensure!(matches!(verb, Some("move" | "pace")), msg::VERIFY_ONLY);
         }
         // The timed drag also calls this hook with "move" between segments.
         // Check the same stream throughout, including a rotate-and-return.
         if pressing || self.dragging.load(SeqCst) || verifying || composing {
-            let stream = *self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
+            let stream = *self.stream.lock().map_err(|_| anyhow!(msg::FRAME_ERROR))?;
             if let Some(s) = stream {
                 let (frame, _) = self.read()?;
                 if composing {
-                    ensure!(
-                        frame.age() <= Duration::from_millis(1500),
-                        "中文输入已中断，请核对投屏"
-                    );
+                    ensure!(frame.age() <= Duration::from_millis(1500), msg::HAN_STREAM);
                 }
                 if pressing {
                     let max_age = Duration::from_millis(if s.visual { 800 } else { 1500 });
-                    ensure!(frame.age() <= max_age, "投屏画面过期，已取消按下操作");
+                    ensure!(frame.age() <= max_age, msg::FRAME_EXPIRED);
                 }
                 ensure!(
                     !ScreenMap::detect(&frame.image, s.screen.w, s.screen.h).landscape(),
-                    "屏幕方向已变化，已取消动作"
+                    msg::ORIENTATION_CHANGED
                 );
             }
         }
@@ -149,7 +147,7 @@ impl Guard {
             ensure!(
                 latest.epoch == obs.frame.epoch
                     && latest.rgb.dimensions() == obs.frame.rgb.dimensions(),
-                "投屏已变化，已取消点击"
+                msg::MIRROR_CHANGED
             );
             if line.starts_with("click ") {
                 obs.frame = latest;
@@ -169,7 +167,7 @@ impl Guard {
             Ok((image, _, seq, generation)) => {
                 ensure!(
                     !ScreenMap::detect(&image, screen.w, screen.h).landscape(),
-                    "坐标控制仅支持手机竖屏"
+                    msg::PORTRAIT_ONLY
                 );
                 Some(Stream {
                     seq,
@@ -180,9 +178,9 @@ impl Guard {
                 })
             }
             Err(_) if !visual => None,
-            Err(e) => return Err(e.context("请先连接屏幕镜像，再使用视觉定位")),
+            Err(e) => return Err(e.context(msg::MIRROR_FIRST)),
         };
-        let mut previous = self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
+        let mut previous = self.stream.lock().map_err(|_| anyhow!(msg::FRAME_ERROR))?;
         let changed = match (*previous, stream) {
             (Some(a), Some(b)) => {
                 a.generation != b.generation || a.dimensions != b.dimensions || a.seq > b.seq
@@ -197,13 +195,13 @@ impl Guard {
     fn read(&self) -> Result<(Frame, Option<u64>)> {
         self.check()?;
         let (image, captured, seq, generation) = (self.latest)()?;
-        let mut state = self.stream.lock().map_err(|_| anyhow!("画面状态异常"))?;
-        let stream = state.as_mut().context("未连接投屏")?;
+        let mut state = self.stream.lock().map_err(|_| anyhow!(msg::FRAME_ERROR))?;
+        let stream = state.as_mut().context(msg::NO_MIRROR)?;
         ensure!(
             generation == stream.generation
                 && seq >= stream.seq
                 && image.dimensions() == stream.dimensions,
-            "镜像连接或画面尺寸已变化，已取消动作，请重新截图"
+            msg::STREAM_CHANGED
         );
         stream.seq = seq;
         Ok((

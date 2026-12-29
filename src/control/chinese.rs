@@ -1,6 +1,9 @@
 //! iOS hardware full Pinyin. Only a visible numbered match can commit a phrase.
 use super::*;
-use crate::ocr::{self, Word};
+use crate::{
+    i18n::Message,
+    ocr::{self, Word},
+};
 use image::{Rgb, RgbImage};
 use iphone_mcp_vision::Frame;
 use pinyin::ToPinyin;
@@ -214,18 +217,18 @@ pub fn validate_text(text: &str) -> Result<()> {
                 && text
                     .bytes()
                     .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\n')),
-            "英文输入最多 1024 个字符"
+            msg::ASCII_LIMIT
         );
         return Ok(());
     }
-    ensure!(text.chars().count() <= 128, "中文输入最多 128 个字符");
+    ensure!(text.chars().count() <= 128, msg::HAN_LIMIT);
     ensure!(
         text.chars().next().is_some_and(han)
             && text.chars().all(|c| literal(c).is_some()
                 || han(c)
                     && c.to_pinyin()
                         .is_some_and(|p| p.plain().bytes().all(|b| b.is_ascii_lowercase()))),
-        "中文输入请先输入汉字，支持数字、空格和常用中文标点，请分开发送英文"
+        msg::HAN_FORMAT
     );
     Ok(())
 }
@@ -255,6 +258,26 @@ fn part(text: &str) -> (&str, String) {
     (&text[..end], keys)
 }
 
+// The desktop counts verified input locally. Keep the reason separate so it
+// can be shown in either language without parsing the progress sent to MCP.
+#[derive(Debug)]
+pub struct InterruptedInput {
+    pub reason: Message,
+    pub confirmed: usize,
+}
+
+impl std::fmt::Display for InterruptedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}。已确认 {} 个字符，请勿重复输入",
+            self.reason, self.confirmed
+        )
+    }
+}
+
+impl std::error::Error for InterruptedInput {}
+
 impl Control {
     pub(super) fn type_chinese(
         &self,
@@ -263,11 +286,8 @@ impl Control {
         mut confirmed: impl FnMut(usize),
     ) -> Result<Value> {
         validate_text(text)?;
-        ensure!(
-            ocr::available(),
-            "中文输入需要 Windows 简体中文文字识别语言包"
-        );
-        let (image, _, _, stream) = (self.latest)().context("中文输入需要确认竖屏投屏")?;
+        ensure!(ocr::available(), msg::HAN_OCR);
+        let (image, _, _, stream) = (self.latest)().context(msg::HAN_APPROVAL)?;
         let key = InputSession {
             input_epoch: epoch,
             stream,
@@ -277,14 +297,14 @@ impl Control {
         self.refresh_status(&mut state)?;
         let fast = state.fast;
         let session = self.admit(&mut state, epoch, fast)?;
-        ensure!(session.route.is_some(), "中文输入请先连接手机与控制板");
+        ensure!(session.route.is_some(), msg::HAN_ROUTE);
         if session
             .guard
             .begin_frames(true, session.actions.motion().cfg.screen)?
         {
             session.reset_pointer(fast);
         }
-        ensure!(self.is_current(key), "中文输入已中断，请核对投屏");
+        ensure!(self.is_current(key), msg::HAN_STREAM);
         let start = Instant::now();
         let mut offset = 0;
         let mut verified = 0;
@@ -312,16 +332,13 @@ impl Control {
         })();
         session.guard.composing(false);
         self.checked(&mut state, result).map_err(|e| {
-            let message = e.to_string();
-            let reason = if message.starts_with("中文输入") {
-                message.as_str()
-            } else {
-                "中文输入已中断，请核对手机内容"
-            };
-            anyhow!(
-                "{reason}。已确认 {} 个字符，请勿重复输入",
-                text[..offset].chars().count()
-            )
+            anyhow!(InterruptedInput {
+                reason: e
+                    .downcast_ref::<Message>()
+                    .cloned()
+                    .unwrap_or(msg::HAN_INTERRUPTED),
+                confirmed: text[..offset].chars().count(),
+            })
         })
     }
 
@@ -336,13 +353,13 @@ impl Control {
             Ok(find_candidate(&frame.image, &before.image, phrase)?
                 .map(|c| (c, frame.image.clone())))
         })?
-        .context("中文输入未找到对应候选，请检查全拼和手机上待选的拼音")?;
+        .context(msg::HAN_NOT_FOUND)?;
         self.recheck(session, key)?;
         let latest = session.guard.verification_frame()?;
         ensure!(
             latest.age() <= Duration::from_millis(750)
                 && candidate.change(&latest.image, &picture) < 0.025,
-            "中文输入候选已变化，请检查手机上的拼音"
+            msg::HAN_CHANGED
         );
         session.actions.key(&candidate.number.to_string())?;
         observe(&session.guard, latest.seq, |frame| {
@@ -350,7 +367,7 @@ impl Control {
                 .committed(&frame.image, &picture, phrase)?
                 .then_some(()))
         })?
-        .context("中文输入已选词但未能确认结果，请先核对手机内容")?;
+        .context(msg::HAN_UNCONFIRMED)?;
         self.recheck(session, key)
     }
 }

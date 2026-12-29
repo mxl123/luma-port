@@ -605,7 +605,9 @@ fn maps_apple_model_identifiers_to_exact_portrait_logical_sizes() {
     let f = Fixture::new();
     let pm16 = suggest_for_model(&f.dir(), "iPhone17,2").unwrap();
     assert_eq!((pm16.width, pm16.height), (440, 956));
-    assert_eq!(pm16.label, "iPhone 16 Pro Max");
+    assert_eq!(pm16.label.to_string(), "iPhone 16 Pro Max");
+    let se = suggest_for_model(&f.dir(), "iPhone12,8").unwrap();
+    assert_eq!(json!(se)["label"], "iPhone SE (第 2 代)");
 
     let pro14 = suggest_for_model(&f.dir(), "iPhone15,2").unwrap();
     assert_eq!((pro14.width, pro14.height), (393, 852));

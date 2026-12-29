@@ -85,7 +85,7 @@ impl Desktop {
 
     pub(super) fn choose_mode(&mut self, fast: bool) {
         if fast && !self.fast_available() {
-            self.toast("请先连接控制板，竖屏投屏并完成指针校准");
+            self.toast(msg::FAST_REQUIRES_CALIBRATION);
             return;
         }
         self.input.fast = if fast {
@@ -167,13 +167,13 @@ impl Desktop {
         }
         if pressed && input.hovered() && self.pointer_down.is_none() {
             if self.task.is_some() {
-                self.toast("上个操作还在执行，本次未发送");
+                self.toast(msg::INPUT_BUSY);
                 return;
             }
             let size = self.hub.size();
             let map = frame.map(size);
             if map.landscape() {
-                self.toast("请切换到竖屏再操作");
+                self.toast(msg::PORTRAIT);
                 return;
             }
             let down = ui
@@ -211,7 +211,7 @@ impl Desktop {
                 let result = hub.control.run_gesture(gesture);
                 hub.record(true, "pointer", at.elapsed(), result.is_ok());
                 result?;
-                Ok(Outcome::Done(String::new()))
+                Ok(Outcome::Done)
             });
         }
         let Some(capture) = &mut self.pointer_down else {

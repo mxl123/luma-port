@@ -12,6 +12,7 @@ use self::{
     process::{Endpoint, Startup},
     wire::{Request, Snapshot, IO_TIMEOUT},
 };
+use crate::i18n::msg;
 use crate::{
     receiver::{AdaptiveDisplay, Event, QualityTier},
     settings::Settings,
@@ -60,7 +61,7 @@ async fn shutdown(endpoint: &Endpoint, dir: PathBuf) -> Result<()> {
     let mut io = wire::connect(endpoint).await?;
     timeout(IO_TIMEOUT, async {
         wire::send(&mut io, &Request::Stop).await?;
-        ensure!(io.read_u8().await? == 1, "接收器未确认停止");
+        ensure!(io.read_u8().await? == 1, msg::STOP_UNCONFIRMED);
         anyhow::Ok(())
     })
     .await??;
@@ -70,7 +71,7 @@ async fn shutdown(endpoint: &Endpoint, dir: PathBuf) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let deadline = std::time::Instant::now() + IO_TIMEOUT;
         while process::running(&dir)?.is_some_and(|ep| ep.token == token) {
-            ensure!(std::time::Instant::now() < deadline, "停止接收超时");
+            ensure!(std::time::Instant::now() < deadline, msg::STOP_TIMEOUT);
             std::thread::sleep(Duration::from_millis(25));
         }
         Ok(())
@@ -98,7 +99,7 @@ pub async fn attach(
         let reconnect = previous == Some(true);
         let ep = tokio::task::spawn_blocking(move || {
             if reconnect {
-                process::running(&start.dir)?.context("接收器已停止")
+                process::running(&start.dir)?.context(msg::RECEIVER_STOPPED)
             } else {
                 process::ensure_running(&start)
             }
@@ -121,7 +122,7 @@ pub async fn attach(
             }
             result = stream(&ep, &hub, &display, update) => {
                 if previous.is_some() {
-                    return result.context("接收器连接已断开");
+                    return result.context(msg::RECEIVER_LOST);
                 }
                 hub.control.interrupt();
                 hub.video.attached(true);

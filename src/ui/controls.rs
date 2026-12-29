@@ -4,6 +4,7 @@ use super::*;
 
 impl Desktop {
     pub(super) fn board_details(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         if let Some(endpoint) = self.device.as_ref().and_then(|d| d["endpoint"].as_str()) {
             ui.add(Label::new(endpoint).truncate())
                 .on_hover_text(endpoint);
@@ -12,14 +13,14 @@ impl Desktop {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 8.) * 0.5;
                 if ui
-                    .add(Button::new("检查连接").min_size(vec2(width, 30.)))
+                    .add(Button::new(t.check_connection).min_size(vec2(width, 30.)))
                     .clicked()
                 {
                     self.action("status", json!({}));
                 }
                 if ui
-                    .add(Button::new("断开").min_size(vec2(width, 30.)))
-                    .on_hover_text("断开控制板并停止自动重连")
+                    .add(Button::new(t.disconnect).min_size(vec2(width, 30.)))
+                    .on_hover_text(t.disconnect_hint)
                     .clicked()
                 {
                     self.disconnect();
@@ -29,6 +30,7 @@ impl Desktop {
     }
 
     pub(super) fn connected_desk(&mut self, ui: &mut Ui, status: &str) {
+        let t = self.labels();
         let c = colors(ui);
         let height = ui.ctx().content_rect().height();
         let compact = height < 570.;
@@ -40,7 +42,10 @@ impl Desktop {
             }
             let busy = self.task == Some(Task::Type);
             if ui
-                .add_enabled(!busy, Button::new("收起键盘").frame_when_inactive(false))
+                .add_enabled(
+                    !busy,
+                    Button::new(t.hide_keyboard).frame_when_inactive(false),
+                )
                 .clicked()
             {
                 self.shortcut_keys = false;
@@ -55,14 +60,14 @@ impl Desktop {
         let (row, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
         let response = response
-            .on_hover_text("查看端口、检查连接或断开控制板")
+            .on_hover_text(t.show_details)
             .on_hover_cursor(CursorIcon::PointingHand);
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::CollapsingHeader,
                 true,
                 self.board.expanded,
-                "ESP32 连接详情",
+                t.esp_details,
             )
         });
         if response.clicked() {
@@ -105,16 +110,16 @@ impl Desktop {
         }
         ui.separator();
         if !self.hub.video.input_allowed() {
-            note(ui, "核对画面，在预览下方确认本次投屏。");
+            note(ui, t.approve_preview);
             return;
         }
         let ready = self.can_input();
         let live = self.hub.video.latest().is_ok();
         let idle = self.task.is_none();
         if self.hub.control.paused() && !live {
-            note(ui, "操控已暂停，点「恢复操控」继续。");
+            note(ui, t.paused_hint);
         }
-        if compact && self.board.pointer_open && ui.button("返回操控").clicked() {
+        if compact && self.board.pointer_open && ui.button(t.back_to_controls).clicked() {
             self.board.pointer_open = false;
         }
         if !self.shortcut_keys && (!compact || self.board.pointer_open) {
@@ -126,20 +131,20 @@ impl Desktop {
                         ui,
                         ui.available_width(),
                         fast,
-                        &[(false, "视觉校正"), (true, "快速估算")],
+                        &[(false, t.visual), (true, t.fast)],
                     ) {
                         self.choose_mode(next);
                     }
                 });
                 if fast {
-                    note(ui, "快速估算可能偏移，精确点击请用视觉校正。");
+                    note(ui, t.fast_warning);
                 }
             }
             if live {
                 if let Some(warning) = &self.auto_cal_note {
-                    ui.colored_label(c.error, warning);
+                    ui.colored_label(c.error, warning.text(self.prefs.language));
                 } else if !calibrated {
-                    note(ui, "在 iPhone 开启辅助触控，指针颜色设为红色。");
+                    note(ui, t.red_pointer);
                 }
             }
         }
@@ -152,17 +157,17 @@ impl Desktop {
         let w = (ui.available_width() - 8.) * 0.5;
         let mut toggle_keys = false;
         ui.horizontal(|ui| {
-            if shortcut(ui, "回主屏幕", Icon::Home, w, idle && ready, false).clicked() {
+            if shortcut(ui, t.home_screen, Icon::Home, w, idle && ready, false).clicked() {
                 self.action("home_screen", json!({}));
             }
             let label = if calibrated {
-                "重新校准"
+                t.recalibrate
             } else {
-                "校准指针"
+                t.calibrate
             };
             if shortcut(ui, label, Icon::Focus, w, live && ready && idle, false)
-                .on_hover_text("竖屏显示红色指针，校准期间请勿移动手机指针")
-                .on_disabled_hover_text("先连接竖屏镜像并恢复操控")
+                .on_hover_text(t.calibrate_hint)
+                .on_disabled_hover_text(t.portrait_required)
                 .clicked()
             {
                 self.choose_mode(false);
@@ -175,7 +180,7 @@ impl Desktop {
         ui.horizontal(|ui| {
             if shortcut(
                 ui,
-                "键盘输入",
+                t.keyboard,
                 Icon::Keyboard,
                 w,
                 ready && idle,
@@ -185,9 +190,9 @@ impl Desktop {
             {
                 toggle_keys = true;
             }
-            if shortcut(ui, "复制画面", Icon::Capture, w, live, false)
-                .on_hover_text("将当前投屏原图复制到本机剪贴板")
-                .on_disabled_hover_text("连接镜像后可复制")
+            if shortcut(ui, t.copy_frame, Icon::Capture, w, live, false)
+                .on_hover_text(t.copy_frame_hint)
+                .on_disabled_hover_text(t.mirror_first)
                 .clicked()
             {
                 self.copy_frame(ui.ctx());
@@ -196,7 +201,7 @@ impl Desktop {
         if compact
             && ui
                 .add(
-                    Button::new("指针与滚动")
+                    Button::new(t.pointer_controls)
                         .min_size(vec2(ui.available_width(), 32.))
                         .frame_when_inactive(false),
                 )
@@ -215,6 +220,7 @@ impl Desktop {
     }
 
     pub(super) fn pointer_verification(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         let frame = self
             .hub
             .video
@@ -224,17 +230,17 @@ impl Desktop {
         let ready = self.can_input() && self.task.is_none() && frame.is_some();
         let running = self.task == Some(Task::VerifyPointer);
         let label = if running {
-            "正在验证指针"
+            t.verifying
         } else {
-            "验证并修复指针"
+            t.verify_repair
         };
         if ui
             .add_enabled(
                 ready,
                 Button::new(label).min_size(vec2(ui.available_width(), 32.)),
             )
-            .on_hover_text("如有偏移，将自动校准并再次验证。按 Esc 暂停。")
-            .on_disabled_hover_text("先连接控制板和竖屏镜像，确认投屏并恢复操控")
+            .on_hover_text(t.repair_hint)
+            .on_disabled_hover_text(t.verify_requirements)
             .clicked()
         {
             // An inconclusive result must not start a second automatic calibration.
@@ -242,25 +248,25 @@ impl Desktop {
             self.action("verify_pointer", json!({"recover":true}));
         }
         if running {
-            note(ui, "请勿移动指针，按 Esc 暂停。");
+            note(ui, t.keep_pointer_still);
             return;
         }
-        note(ui, "请竖屏并停在安全画面。只移动指针，不点击。");
+        note(ui, t.moves_only);
         if let Some(check) = self.hub.control.pointer_check() {
             let c = colors(ui);
             let valid = check["verified"] == true;
             let text = match check["outcome"].as_str() {
-                Some("verified") if valid => "指针位置已验证",
-                Some("recovered") if valid => "已自动校准并通过验证",
-                Some("no_frames") => "投屏画面未更新，请检查投屏后再试。",
-                Some("not_seen") => "未看到指针移动，请核对手机和红色指针设置。",
-                Some("drift") => "指针有偏移，请验证并修复指针。",
-                Some("uncalibrated") => "指针未校准，请验证并修复指针。",
-                Some("recovery_failed") => "自动校准未通过验证，请检查红色指针后再试。",
-                _ => "指针验证未完成。",
+                Some("verified") if valid => t.verified,
+                Some("recovered") if valid => t.recovered,
+                Some("no_frames") => t.no_frames,
+                Some("not_seen") => t.not_seen,
+                Some("drift") => t.drift,
+                Some("uncalibrated") => t.uncalibrated_hint,
+                Some("recovery_failed") => t.repair_failed,
+                _ => t.incomplete,
             };
             let message = match check["error_pt"].as_f64() {
-                Some(pt) => format!("{text}  位移最大偏差 {pt:.1} pt"),
+                Some(pt) => t.max_error(text, pt),
                 None => text.to_owned(),
             };
             ui.colored_label(if valid { c.online } else { c.error }, message);
@@ -285,20 +291,21 @@ impl Desktop {
                 .is_ok_and(|current| current.epoch == frame.epoch)
             {
                 ctx.copy_image(image);
-                self.toast("画面已发送到剪贴板");
+                self.toast(msg::FRAME_COPIED);
                 return;
             }
         }
-        self.toast("投屏已变化，未复制画面");
+        self.toast(msg::FRAME_CHANGED);
     }
 
     fn pointer_controls(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         let c = colors(ui);
         let old = self.prefs.pointer;
         let settings = &mut self.prefs.pointer;
         ui.add_space(8.);
         ui.horizontal(|ui| {
-            ui.label("滚动速度");
+            ui.label(t.scroll_speed);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{}%", settings.scroll_percent))
@@ -307,11 +314,11 @@ impl Desktop {
                 );
             });
         });
-        let finished = speed(ui, &mut settings.scroll_percent);
+        let finished = speed(ui, &mut settings.scroll_percent, t);
         ui.add_space(5.);
         for (label, value, caption) in [
-            ("指针辅助", &mut settings.guides, Some("显示十字准线与坐标")),
-            ("反转滚动", &mut settings.reverse, None),
+            (t.guides, &mut settings.guides, Some(t.guides_hint)),
+            (t.reverse, &mut settings.reverse, None),
         ] {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -340,7 +347,7 @@ impl Desktop {
     }
 }
 
-fn speed(ui: &mut Ui, value: &mut u16) -> bool {
+fn speed(ui: &mut Ui, value: &mut u16, t: &Labels) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::click_and_drag());
     let c = colors(ui);
@@ -363,7 +370,7 @@ fn speed(ui: &mut Ui, value: &mut u16) -> bool {
     if response.double_clicked() {
         *value = 100;
     }
-    response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(*value), "滚动速度"));
+    response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(*value), t.scroll_speed));
     let x = bar.left() + bar.width() * ((f32::from(*value) - 50.) / 150.).clamp(0., 1.);
     let mid = pos2(x, bar.center().y);
     let p = ui.painter();
@@ -387,7 +394,7 @@ fn speed(ui: &mut Ui, value: &mut u16) -> bool {
     }
     response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("双击恢复 100%，方向键微调")
+        .on_hover_text(t.speed_hint)
         .drag_stopped()
 }
 
@@ -401,7 +408,10 @@ fn shortcut(
 ) -> Response {
     if ui.ctx().content_rect().height() < 570. {
         return ui
-            .add_enabled_ui(enabled, |ui| action_button(ui, label, width, icon))
+            .add_enabled_ui(enabled, |ui| {
+                ui.spacing_mut().button_padding.x = 6.;
+                action_button(ui, label, width, icon)
+            })
             .inner;
     }
     ui.add_enabled_ui(enabled, |ui| {

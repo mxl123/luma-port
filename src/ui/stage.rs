@@ -1,5 +1,7 @@
 use super::*;
 
+const CONFIRM_WIDTH: f32 = 140.;
+
 pub(super) fn preview_image(w: u32, h: u32, pixels: &[u8]) -> ColorImage {
     let dims = [w as usize, h as usize];
     let mut image = ColorImage::filled(dims, Color32::TRANSPARENT);
@@ -9,11 +11,11 @@ pub(super) fn preview_image(w: u32, h: u32, pixels: &[u8]) -> ColorImage {
     image
 }
 
-pub(super) fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
+pub(super) fn pause_button(ui: &mut Ui, paused: bool, c: Palette, t: &Labels) -> Response {
     let (action, color) = if paused {
-        ("恢复操控", c.panel)
+        (t.resume, c.panel)
     } else {
-        ("暂停操控", c.text)
+        (t.pause, c.text)
     };
     let id = Id::new("play-pause");
     let button = Button::new((
@@ -47,11 +49,9 @@ pub(super) fn pause_button(ui: &mut Ui, paused: bool, c: Palette) -> Response {
             }
         }
     }
-    button.response.on_hover_text(if paused {
-        "恢复手机输入"
-    } else {
-        "Esc 暂停新的手机输入，仍可查看画面"
-    })
+    button
+        .response
+        .on_hover_text(if paused { t.resume_hint } else { t.pause_hint })
 }
 
 impl Desktop {
@@ -132,11 +132,11 @@ impl Desktop {
             .scope_builder(bar("header", content), |ui| self.stage_header(ui, live))
             .inner;
         let writing = matches!(self.task, Some(Task::Flash | Task::Configure));
-        if window::titlebar(ui, header, actions, writing || self.stopping) {
+        if window::titlebar(ui, header, actions, writing || self.stopping, self.labels()) {
             self.toast(if self.stopping {
-                "正在停止接收"
+                msg::STOPPING
             } else {
-                "正在写入控制板，请等待完成后再关闭"
+                msg::WRITING_CLOSE
             });
         }
         let footer = Rect::from_min_max(
@@ -154,6 +154,7 @@ impl Desktop {
         waiting: bool,
         mut entrance: f32,
     ) {
+        let t = self.labels();
         let dims = f.rgb.dimensions();
         let short = view.height() < 450.;
         let pad = if short { 8. } else { 18. };
@@ -267,7 +268,7 @@ impl Desktop {
             p.text(
                 image.center() + vec2(0., 11.),
                 Align2::CENTER_CENTER,
-                "操控已暂停",
+                t.input_paused,
                 FontId::proportional(13.),
                 Color32::WHITE,
             );
@@ -278,7 +279,12 @@ impl Desktop {
             self.gesture(ui, f, image);
         }
         let center = pos2(view.center().x, view.bottom() - pad - height * 0.5);
-        let row_width = (view.width() - 24.).min(if waiting { 290. } else { 414. });
+        let requested = if waiting {
+            CONFIRM_WIDTH + ui.spacing().item_spacing.x + note_width(ui, t.approve_access)
+        } else {
+            456.
+        };
+        let row_width = (view.width() - 24.).min(requested);
         let rect = Rect::from_center_size(center, vec2(row_width, height));
         ui.scope_builder(
             UiBuilder::new()
@@ -290,16 +296,16 @@ impl Desktop {
     }
 
     fn live_controls(&mut self, ui: &mut Ui, f: &crate::video::Frame, waiting: bool) {
+        let t = self.labels();
         let c = colors(ui);
         if waiting {
-            if prominent(ui, "确认本次投屏", vec2(116., 32.))
-                .on_hover_text("请先核对画面，确认后才允许 MCP 读取和操控")
+            if prominent(ui, t.confirm_session, vec2(CONFIRM_WIDTH, 32.))
+                .on_hover_text(t.confirm_hint)
                 .clicked()
-                && self.hub.video.confirm(f.epoch)
             {
-                self.air = "正在投屏".into();
+                self.hub.video.confirm(f.epoch);
             }
-            note(ui, "允许 MCP 截图和操控");
+            note(ui, t.approve_access);
             return;
         }
         let paused = self.hub.control.paused();
@@ -310,14 +316,14 @@ impl Desktop {
             crate::video::NetworkHealth::Poor => c.error,
         };
         let rate = if idle {
-            "画面静止".to_owned()
+            t.still.to_owned()
         } else if f.fps < 0.1 {
-            "采样中".to_owned()
+            t.sampling.to_owned()
         } else {
             format!("{:.0} fps", f.fps)
         };
         let detail = if let Some(model) = &self.detected_model {
-            model.clone()
+            model.text(self.prefs.language).to_owned()
         } else {
             format!("{} × {}", f.rgb.width(), f.rgb.height())
         };
@@ -338,7 +344,7 @@ impl Desktop {
             144.
         };
         let available = (ui.available_width() - button - 12.).max(45.);
-        let decode = format!("解码 {:.1} ms", f.decode.as_secs_f64() * 1000.);
+        let decode = t.decode(f.decode.as_secs_f64() * 1000.);
         // Retain the refresh state at every width. Avoid truncating a number or unit.
         let choices = [
             format!("{detail}  {decode}  {rate}"),
@@ -357,29 +363,20 @@ impl Desktop {
                 c.secondary,
             );
         }
-        response
-        .on_hover_text(format!(
-            "{detail} · {} × {}，{}，{:.1} Mbps，解码 {:.1} ms\n上一秒最大帧间隔 {} ms，当前帧已到达 {} ms",
-            f.rgb.width(),
-            f.rgb.height(),
-            f.health.label(),
-            if idle { 0. } else { f.bitrate_mbps },
-            f.decode.as_secs_f64() * 1000.,
-            f.max_gap_ms,
-            f.at.elapsed().as_millis()
-        ));
+        response.on_hover_text(t.frame_details(&detail, f, idle));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if self.device.is_some() || paused {
-                if pause_button(ui, paused, c).clicked() {
+                if pause_button(ui, paused, c, t).clicked() {
                     self.pause(!paused);
                 }
-            } else if action_button(ui, "连接 ESP32 以操控", button, Icon::Board).clicked() {
+            } else if action_button(ui, t.connect_input, button, Icon::Board).clicked() {
                 self.open_panel(Some(Page::Desk));
             }
         });
     }
 
     fn empty_stage(&mut self, ui: &mut Ui, view: Rect, c: Palette, progress: motion::Progress) {
+        let t = self.labels();
         let p = ui.painter_at(view);
         let running = self.stop.is_some();
         let pairing = running && !self.compatibility && self.pin_visible;
@@ -398,15 +395,15 @@ impl Desktop {
             progress,
         );
         let title = if self.stopping {
-            "正在停止接收"
+            t.stopping
         } else if !running {
-            "接收已关闭"
+            t.stopped
         } else if pairing {
-            "在 iPhone 上输入配对码"
-        } else if self.air == "正在连接" || self.air == "等待画面" {
-            "正在连接 iPhone"
+            t.enter_pin
+        } else if self.connecting {
+            t.connecting_iphone
         } else {
-            "连接你的 iPhone"
+            t.connect_iphone
         };
         let title = spaced(
             &p,
@@ -422,11 +419,11 @@ impl Desktop {
                 p.text(
                     pos2(cx, title_y + 44.),
                     Align2::CENTER_CENTER,
-                    "开启后，局域网中的 iPhone 可发现 LumaPort",
+                    t.enable_receiver,
                     FontId::proportional(14.),
                     c.secondary,
                 );
-                if centered_action(ui, pos2(cx, title_y + 106.), "开启接收").clicked() {
+                if centered_action(ui, pos2(cx, title_y + 106.), t.start_receiving).clicked() {
                     self.start_air(ui.ctx());
                 }
             }
@@ -438,8 +435,8 @@ impl Desktop {
         } else {
             "LumaPort"
         };
-        let mirror = format!("打开屏幕镜像，选择 {name}");
-        let steps = ["让 iPhone 和这台电脑连接同一网络", &mirror];
+        let mirror = t.mirror(name);
+        let steps = [t.same_network, &mirror];
         let lines =
             steps.map(|text| spaced(&p, text, FontId::proportional(14.), 0.42, c.secondary));
         let width = lines[0].size().x.max(lines[1].size().x);
@@ -464,7 +461,7 @@ impl Desktop {
             p.text(
                 action,
                 Align2::CENTER_CENTER,
-                "兼容模式免配对码，请仅在可信网络中使用",
+                t.trusted_network,
                 FontId::proportional(13.),
                 c.secondary,
             );
@@ -494,14 +491,14 @@ impl Desktop {
             }
             let hide = Rect::from_center_size(action + vec2(126., 0.), vec2(68., 36.));
             if ui
-                .place(hide, Button::new("隐藏").frame_when_inactive(false))
-                .on_hover_text("隐藏配对码")
+                .place(hide, Button::new(t.hide).frame_when_inactive(false))
+                .on_hover_text(t.hide_pin)
                 .clicked()
             {
                 self.pin_visible = false;
             }
-        } else if centered_action(ui, action, "显示配对码")
-            .on_hover_text("仅在手机提示输入配对码时使用")
+        } else if centered_action(ui, action, t.show_pin)
+            .on_hover_text(t.show_pin_hint)
             .clicked()
         {
             self.pin_visible = true;

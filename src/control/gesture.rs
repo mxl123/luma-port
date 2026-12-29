@@ -52,13 +52,10 @@ impl Gesture {
 
     fn validate(&self, sample: &Sample) -> Result<()> {
         ensure!(!sample.cancelled, "已取消手势");
-        ensure!(
-            self.started.elapsed() < HOLD_LIMIT,
-            "已超过长按上限，请松开鼠标"
-        );
+        ensure!(self.started.elapsed() < HOLD_LIMIT, msg::HOLD_LIMIT);
         ensure!(
             sample.released.is_none_or(|t| t.elapsed() < RELEASE_LIMIT),
-            "定位时间过长，已取消过期手势"
+            msg::LATE_GESTURE
         );
         Ok(())
     }
@@ -134,7 +131,7 @@ impl Control {
         let session = self.admit(&mut state, gesture.pause_epoch, fast)?;
         ensure!(
             !gesture.fast || session.actions.motion().cfg.calibrated,
-            "当前设备尚未校准，请使用视觉校正"
+            msg::USE_VISUAL
         );
         let screen = session.actions.motion().cfg.screen;
         ensure!(

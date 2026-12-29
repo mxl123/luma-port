@@ -1,4 +1,5 @@
 //! Single latest-frame slot shared by the renderer, control loop and MCP clients.
+use crate::i18n::msg;
 use anyhow::{anyhow, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fast_image_resize::{
@@ -47,14 +48,6 @@ impl NetworkHealth {
             Self::Good => "good",
             Self::Fair => "fair",
             Self::Poor => "poor",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Good => "网络良好",
-            Self::Fair => "网络一般",
-            Self::Poor => "网络较弱",
         }
     }
 }
@@ -459,9 +452,9 @@ impl Video {
         let frame = self.tx.borrow().clone();
         frame.ok_or_else(|| {
             if self.input_allowed() {
-                anyhow!("请在 iPhone 控制中心通过屏幕镜像连接 LumaPort")
+                anyhow!(msg::MIRROR)
             } else {
-                anyhow!("请在 LumaPort 窗口确认本次兼容投屏")
+                anyhow!(msg::APPROVE)
             }
         })
     }

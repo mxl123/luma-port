@@ -7,6 +7,7 @@ fn desktop() -> Desktop {
     setup(&ctx);
     let dir = std::env::temp_dir().join(format!("lumaport-layout-{}", secret()));
     let mut prefs = Settings::create(&dir);
+    prefs.language = Language::Chinese;
     prefs.size = (414, 736);
     Desktop::with_settings(&ctx, dir, prefs, None)
 }
@@ -638,7 +639,7 @@ async fn link_error_clears_stale_device_and_secrets_stay_out_of_errors() -> Resu
     p.app.poll();
     assert!(p.app.device.is_none());
     assert!(p.app.typing.is_empty());
-    let e = p.app.error.as_deref().unwrap();
+    let e = p.app.error.as_ref().unwrap().text(p.app.prefs.language);
     assert!(!e.contains("host-private-token"));
     assert!(e.contains("连接"));
     p.finish()?;
@@ -660,6 +661,108 @@ pub(crate) fn headless_preview(hub: Hub) -> impl FnMut() -> u64 {
 }
 
 #[test]
+fn detected_model_uses_the_active_language_without_changing_the_stream() {
+    let mut app = desktop();
+    app.tx
+        .send(Msg::Air(receiver::Event::ClientInfo {
+            model: "iPhone12,8".into(),
+        }))
+        .unwrap();
+    app.poll();
+    let render = |app: &mut Desktop, events| {
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 630.))),
+            ..Default::default()
+        };
+        app.ctx.clone().run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.inspector(ui, Page::Settings));
+        })
+    };
+    let at = render(&mut app, vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "设备尺寸与指针归零" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    render(&mut app, vec![Event::PointerMoved(at)]);
+    render(&mut app, vec![button(at, true)]);
+    render(&mut app, vec![button(at, false)]);
+    for (lang, model) in [
+        (Language::Chinese, "iPhone SE (第 2 代)"),
+        (Language::English, "iPhone SE (2nd gen.)"),
+    ] {
+        app.prefs.language = lang;
+        assert!(
+            render(&mut app, vec![]).shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Text(t) if t.galley.text().contains(model))
+            }),
+            "missing {model}"
+        );
+    }
+}
+
+#[test]
+fn active_warnings_follow_the_interface_language_without_echoing_device_data() {
+    let mut app = desktop();
+    app.tx
+        .send(Msg::Job(Err(anyhow::anyhow!(
+            "pointer not found: private-reply"
+        ))))
+        .unwrap();
+    for (language, expected) in [
+        (Language::Chinese, "未找到可靠的指针"),
+        (Language::English, "Pointer not found"),
+    ] {
+        app.prefs.language = language;
+        let mut found = false;
+        for _ in 0..2 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 390.))),
+                ..Default::default()
+            };
+            let output = app.ctx.clone().run(input, |ctx| app.render(ctx));
+            for s in output.shapes {
+                if let Shape::Text(t) = s.shape {
+                    assert!(!t.galley.text().contains("private-reply"));
+                    found |= t.galley.text().contains(expected);
+                }
+            }
+        }
+        assert!(found, "missing warning for {language:?}");
+    }
+}
+
+#[test]
+fn typed_and_serialized_errors_keep_their_actionable_details_in_both_languages() {
+    let mut app = desktop();
+    let blocked = iphone_mcp_link::LinkError::BadCommand(msg::ORIENTATION_CHANGED.to_string());
+    app.handle_job_error(Some(Task::Gesture), &blocked.into());
+    assert_eq!(app.error.as_ref(), Some(&msg::ORIENTATION_CHANGED));
+    let flash = anyhow::anyhow!("serial port timeout").context(msg::FLASH_FAILED);
+    app.handle_job_error(Some(Task::Flash), &flash);
+    assert_eq!(app.error.as_ref(), Some(&msg::FLASH_FAILED));
+
+    app.tx
+        .send(Msg::Air(receiver::Event::Error(
+            "视频解码失败 · 已切换备用解码器，等待关键帧".into(),
+        )))
+        .unwrap();
+    app.poll();
+    let warning = app.receiver_error.as_ref().unwrap();
+    assert!(warning.text(Language::English).contains("keyframe"));
+    assert!(warning.text(Language::Chinese).contains("等待关键帧"));
+    for lang in [Language::English, Language::Chinese] {
+        let unknown = msg::receiver_event("视频解码失败 · private-reply");
+        assert!(!unknown.text(lang).contains("private-reply"));
+    }
+}
+
+#[test]
 fn interrupted_text_keeps_only_the_unconfirmed_suffix() {
     let mut app = desktop();
     app.task = Some(Task::Type);
@@ -671,7 +774,11 @@ fn interrupted_text_keeps_only_the_unconfirmed_suffix() {
     app.poll();
     assert_eq!(app.typing, "suffix");
     assert!(!app.refocus_text);
-    assert!(!app.error.unwrap().contains("suffix"));
+    assert!(!app
+        .error
+        .unwrap()
+        .text(app.prefs.language)
+        .contains("suffix"));
 }
 
 #[test]
@@ -682,15 +789,23 @@ fn interrupted_chinese_reports_characters_but_drains_confirmed_bytes() {
     app.typed.store("中文".len(), Ordering::Release);
     app.tx
         .send(Msg::Job(Err(anyhow::anyhow!(
-            "中文输入未看到候选，请切到全拼。已确认 2 个字符，请勿重复输入"
+            crate::control::InterruptedInput {
+                reason: msg::HAN_NOT_FOUND,
+                confirmed: 2
+            }
         ))))
         .unwrap();
     app.poll();
     assert_eq!(app.typing, "123");
-    let error = app.error.unwrap();
+    let message = app.error.unwrap();
+    let english = message.text(Language::English);
+    assert!(english.contains("No matching candidate"));
+    assert_eq!(english.matches("Confirmed 2 / 5").count(), 1);
+    assert!(!english.contains("123"));
+    let error = message.text(Language::Chinese);
     assert!(error.contains("2 / 5"), "{error}");
     assert_eq!(error.matches("已确认").count(), 1);
-    assert!(error.contains("请切到全拼"), "{error}");
+    assert!(error.contains("请检查全拼"), "{error}");
     assert!(!error.contains("123"));
 }
 
@@ -752,12 +867,21 @@ async fn keyboard_switch_needs_a_confirmed_mirror_and_an_idle_controller() -> Re
         vec2(960., 690.),
         vec2(1920., 1080.),
     ] {
-        frame(&mut p.app, size, vec![]);
-        let output = frame(&mut p.app, size, vec![]);
-        for label in ["发送", "切换手机输入法", "退格", "→"] {
-            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
-                Shape::Text(t) if t.galley.text() == label && s.clip_rect.contains_rect(t.visual_bounding_rect())
-            )), "{label} clipped at {size:?}");
+        for (language, labels) in [
+            (
+                Language::English,
+                ["Send", "Switch Phone Keyboard", "Bksp", "→"],
+            ),
+            (Language::Chinese, ["发送", "切换手机输入法", "退格", "→"]),
+        ] {
+            p.app.prefs.language = language;
+            frame(&mut p.app, size, vec![]);
+            let output = frame(&mut p.app, size, vec![]);
+            for label in labels {
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Text(t) if t.galley.text() == label && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                )), "{label} clipped at {size:?}");
+            }
         }
     }
     let click = |app: &mut Desktop| {
@@ -806,11 +930,11 @@ fn reconnect_clears_receiver_warning_without_losing_a_board_error() {
         .send(Msg::Air(receiver::Event::Error("stream".into())))
         .unwrap();
     app.poll();
-    assert_eq!(app.receiver_error.as_deref(), Some("stream"));
+    assert_eq!(app.receiver_error, Some(msg::RECEIVER_FAILED));
     app.tx.send(Msg::Air(receiver::Event::Connected)).unwrap();
     app.poll();
     assert!(app.receiver_error.is_none());
-    assert_eq!(app.error.as_deref(), Some("board"));
+    assert_eq!(app.error, Some("board".into()));
 }
 
 #[test]
@@ -818,6 +942,11 @@ fn stop_fences_late_frames_and_events_before_async_shutdown() -> Result<()> {
     let mut app = desktop();
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     app.stop = Some(stop);
+    app.tx
+        .send(Msg::Air(receiver::Event::WaitingVideo))
+        .unwrap();
+    app.poll();
+    assert!(app.connecting);
     app.hub.video.reset(true);
     app.hub.video.publish(180, 320, vec![100; 180 * 320 * 3]);
     let epoch = app.hub.video.preview().0.unwrap().epoch;
@@ -834,11 +963,151 @@ fn stop_fences_late_frames_and_events_before_async_shutdown() -> Result<()> {
     app.poll();
     assert!(app.hub.video.preview().0.is_none());
     assert!(!app.hub.video.input_allowed());
-    assert_eq!(app.air, "关闭中");
+    assert!(!app.connecting);
     app.tx.send(Msg::Stopped(None)).unwrap();
     app.poll();
     assert!(!app.stopping);
     assert!(app.stop.is_none());
+    Ok(())
+}
+
+#[test]
+fn live_footer_keeps_the_receiver_switches_clear_at_small_widths() {
+    let mut app = desktop();
+    app.stop = Some(tokio::sync::oneshot::channel().0);
+    app.prefs.language = Language::English;
+    app.manual_size_override = true;
+    app.hub.video.publish(180, 320, vec![60; 180 * 320 * 3]);
+    for width in [720., 800., 960.] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 390.))),
+            ..Default::default()
+        };
+        let out = app.ctx.clone().run(input, |ctx| app.render(ctx));
+        let label = |s: &str| {
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == s => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let switches = label("Compatibility mode").unwrap();
+        let stop = label("Stop Receiving").unwrap();
+        let hint = label("Mirroring continues when you close the window");
+        if width >= 960. {
+            assert!(hint.is_some());
+        }
+        if let Some(hint) = hint {
+            assert!(
+                hint.left() > switches.right() + 34.,
+                "hint overlaps mode switch at {width}"
+            );
+            assert!(hint.right() < stop.left() - 16.);
+        }
+    }
+}
+
+#[test]
+fn confirmation_fits_both_languages_at_minimum_size() {
+    let mut app = desktop();
+    app.manual_size_override = true;
+    app.stop = Some(tokio::sync::oneshot::channel().0);
+    app.open_panel(Some(Page::Desk));
+    app.hub.video.reset(true);
+    app.hub.video.publish(180, 320, vec![80; 180 * 320 * 3]);
+    for language in [Language::Chinese, Language::English] {
+        app.prefs.language = language;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 390.))),
+            ..Default::default()
+        };
+        let out = app.ctx.clone().run(input, |ctx| app.render(ctx));
+        let t = app.labels();
+        for label in [t.confirm_session, t.approve_access] {
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Text(text) if text.galley.text() == label && text.galley.rows.len() == 1
+                        && s.clip_rect.contains_rect(text.visual_bounding_rect())
+                )),
+                "{label} must fit on one line"
+            );
+        }
+        assert!(!app.hub.video.input_allowed());
+    }
+}
+
+#[test]
+fn language_switch_updates_the_open_window_and_survives_restart() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("lumaport-language-{}", secret()));
+    let mut app = desktop();
+    app.prefs.language = Language::Chinese;
+    app.writer = Some(crate::settings::Writer::start(dir.clone(), |e| {
+        panic!("{e}")
+    })?);
+    app.stop = Some(tokio::sync::oneshot::channel().0);
+    app.open_panel(Some(Page::Settings));
+    let pin = app.prefs.pin.clone();
+    let key = app.prefs.mcp_key.clone();
+    let render = |app: &mut Desktop, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 390.))),
+            events,
+            ..Default::default()
+        };
+        app.ctx.clone().run(input, |ctx| app.render(ctx))
+    };
+    let visible = |out: &FullOutput, label: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t)
+                    if t.galley.text() == label
+                        && s.clip_rect.contains_rect(t.visual_bounding_rect()) =>
+                {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing or clipped {label}"))
+    };
+    render(&mut app, vec![]);
+    let system = Language::System.labels();
+    for (choice, expected, title, quality) in [
+        (
+            "English",
+            Language::English,
+            "Connect your iPhone",
+            "Video quality",
+        ),
+        (
+            "System",
+            Language::System,
+            system.connect_iphone,
+            system.video_quality,
+        ),
+        ("简体中文", Language::Chinese, "连接你的 iPhone", "投屏画质"),
+        (
+            "English",
+            Language::English,
+            "Connect your iPhone",
+            "Video quality",
+        ),
+    ] {
+        let at = visible(&render(&mut app, vec![]), choice);
+        render(&mut app, vec![Event::PointerMoved(at)]);
+        render(&mut app, vec![button(at, true)]);
+        render(&mut app, vec![button(at, false)]);
+        let out = render(&mut app, vec![]);
+        assert_eq!(app.prefs.language, expected);
+        visible(&out, title);
+        visible(&out, quality);
+        assert!(app.stop.is_some());
+    }
+    drop(app);
+    let saved = Settings::load(&dir)?;
+    assert_eq!(saved.language, Language::English);
+    assert_eq!(saved.pin, pin);
+    assert_eq!(saved.mcp_key, key);
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 
@@ -853,7 +1122,6 @@ fn collapsed_window_exposes_connect_and_settings_at_all_supported_sizes() {
     ] {
         let mut app = desktop();
         app.stop = Some(tokio::sync::oneshot::channel().0);
-        app.air = "等待投屏".into();
         let frame = |app: &mut Desktop, events: Vec<Event>| {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),

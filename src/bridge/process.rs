@@ -1,6 +1,6 @@
 //! The receiver owns a separate lease from the desktop. Only startup and
 //! discovery take the short launch lock, never the lifetime of a GUI.
-use crate::{receiver::QualityMode, settings};
+use crate::{i18n::msg, receiver::QualityMode, settings};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,7 +52,7 @@ fn launch_lock(dir: &Path) -> Result<File> {
         match gate.try_lock() {
             Ok(()) => return Ok(gate),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(POLL),
-            Err(e) => return Err(e).context("无法启动接收器，请重试"),
+            Err(e) => return Err(e).context(msg::RECEIVER_RETRY),
         }
     }
 }
@@ -114,7 +114,7 @@ fn discover(dir: &Path) -> Result<Option<Endpoint>> {
                         && ep.pid != 0
                         && ep.token.len() == 32
                         && ep.token.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "接收器连接信息无效"
+                    msg::RECEIVER_INVALID
                 );
                 return Ok(Some(ep));
             }
@@ -122,7 +122,7 @@ fn discover(dir: &Path) -> Result<Option<Endpoint>> {
                 // The previous receiver is between unpublish and unlock.
                 thread::sleep(POLL);
             }
-            Err(e) => return Err(e).context("无法读取接收器连接信息"),
+            Err(e) => return Err(e).context(msg::RECEIVER_READ),
         }
     }
 }
@@ -162,7 +162,7 @@ fn executable(dir: &Path) -> Result<PathBuf> {
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
-    result.context("无法准备接收器程序")?;
+    result.context(msg::RECEIVER_PREPARE)?;
     Ok(target)
 }
 
@@ -215,19 +215,19 @@ pub(super) fn ensure_running(start: &Startup) -> Result<Endpoint> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("无法启动接收器")?;
+        .context(msg::RECEIVER_START)?;
     let result = (|| {
-        let pipe = child.stdin.take().context("无法打开接收器输入")?;
+        let pipe = child.stdin.take().context(msg::RECEIVER_INPUT)?;
         serde_json::to_writer(pipe, start)?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if let Some(status) = child.try_wait()? {
-                bail!("接收器启动失败 ({status})，请检查 AirPlay 端口");
+                bail!(msg::receiver_exit(status));
             }
             if start.dir.join(ADDRESS).try_exists()? {
-                return discover(&start.dir)?.context("接收器已退出");
+                return discover(&start.dir)?.context(msg::RECEIVER_EXIT);
             }
-            ensure!(Instant::now() < deadline, "等待接收器启动超时");
+            ensure!(Instant::now() < deadline, msg::RECEIVER_TIMEOUT);
             thread::sleep(POLL);
         }
     })();

@@ -281,6 +281,18 @@ pub fn note(ui: &mut Ui, label: impl Into<String>) {
     ui.label(RichText::new(label).color(colors(ui).secondary).size(12.));
 }
 
+pub fn note_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(12.),
+            colors(ui).secondary,
+        )
+        .size()
+        .x
+        .ceil()
+}
+
 pub fn rule(ui: &mut Ui) {
     ui.add_space(4.);
     ui.separator();
@@ -358,9 +370,10 @@ pub fn segments<T: Copy + PartialEq>(
     clicked
 }
 
-pub fn refresh(ui: &mut Ui) -> Response {
+pub fn refresh(ui: &mut Ui, t: &super::Labels) -> Response {
     let response = ui.add(Button::new("").min_size(Vec2::splat(32.)));
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "刷新串口"));
+    response
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), t.refresh_ports));
     let center = response.rect.center();
     let stroke = Stroke::new(1.5_f32, colors(ui).text);
     let arc = (0..=36)
@@ -372,7 +385,7 @@ pub fn refresh(ui: &mut Ui) -> Response {
         vec![tip - vec2(4.5, 0.), tip, tip - vec2(0., 4.5)],
         stroke,
     ));
-    response.on_hover_text("刷新串口")
+    response.on_hover_text(t.refresh_ports)
 }
 
 #[derive(Clone, Copy)]
@@ -596,15 +609,22 @@ pub fn action_button(ui: &mut Ui, label: &str, width: f32, icon: Icon) -> Respon
 }
 
 #[test]
-fn chinese_controls_are_readable_without_system_fonts() {
+fn both_languages_are_readable_without_system_fonts() {
     let ctx = Context::default();
     ctx.set_fonts(system_fonts(false));
+    let glyphs: std::collections::BTreeSet<_> = [
+        include_str!("../i18n/labels.rs"),
+        include_str!("../i18n/msg.rs"),
+        "English 简体中文",
+    ]
+    .into_iter()
+    .flat_map(str::chars)
+    .filter(|ch| !ch.is_whitespace())
+    .collect();
     let _ = ctx.run(Default::default(), |ctx| {
         for font in [FontId::proportional(13.), heading(14.)] {
             ctx.fonts_mut(|f| {
-                for ch in
-                    "连接你的手机显示配对码控制板校准指针视觉校正低延迟暂停操控取消刷写固件".chars()
-                {
+                for &ch in &glyphs {
                     assert!(f.has_glyph(&font, ch), "missing {ch}");
                 }
             });

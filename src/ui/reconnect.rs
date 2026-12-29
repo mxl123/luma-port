@@ -91,9 +91,9 @@ impl Desktop {
         }
         self.update_device(data, size);
         if self.prefs.reconnect.is_none() {
-            self.toast("无法识别控制板，已关闭自动重连");
+            self.toast(msg::UNIDENTIFIED);
         } else if automatic {
-            self.toast("控制板已自动重连");
+            self.toast(msg::RECONNECTED);
         }
     }
 
@@ -103,7 +103,7 @@ impl Desktop {
             self.handle_job_error(Some(Task::Connect), error);
         } else if auth_rejected(error) {
             self.forget_board();
-            self.error = Some("控制密钥验证失败，已停止自动重连。请检查地址和密钥。".into());
+            self.error = Some(msg::RETRY_REJECTED);
         } else {
             self.board.retry.defer();
         }
@@ -113,8 +113,7 @@ impl Desktop {
         if self.hub.control.take_link_loss() && self.device.is_some() {
             self.clear_device();
             if self.prefs.reconnect.is_none() {
-                self.error
-                    .get_or_insert_with(|| "控制板连接已断开，请重新连接。".into());
+                self.error.get_or_insert(msg::DISCONNECTED);
             }
         }
         if self.task.is_some() || self.pointer_down.is_some() || self.input.pending.is_some() {
@@ -143,7 +142,7 @@ impl Desktop {
                     || self.prefs.board_key.len() > 128
                 {
                     self.forget_board();
-                    self.error = Some("请检查 Wi-Fi 地址和控制密钥。".into());
+                    self.error = Some(msg::CHECK_WIFI);
                     return;
                 }
                 Link::Tcp {
@@ -280,7 +279,12 @@ mod tests {
         assert!(app.prefs.reconnect.is_none());
         app.check_board();
         assert!(app.task.is_none());
-        assert!(!app.error.as_deref().unwrap().contains("private"));
+        assert!(!app
+            .error
+            .as_ref()
+            .unwrap()
+            .text(app.prefs.language)
+            .contains("private"));
         drop(app);
         assert!(Settings::load(&dir)?.reconnect.is_none());
         std::fs::remove_dir_all(dir)?;

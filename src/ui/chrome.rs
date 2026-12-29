@@ -3,6 +3,7 @@ use super::*;
 
 impl Desktop {
     pub(super) fn stage_header(&mut self, ui: &mut Ui, live: bool) -> f32 {
+        let t = self.labels();
         let c = colors(ui);
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
         self.artwork.brand(ui.painter(), rect);
@@ -18,28 +19,28 @@ impl Desktop {
                 && !matches!(task, Task::Gesture | Task::Scroll | Task::Key)
         }) {
             ui.add(Spinner::new().size(14.).color(c.accent));
-            ui.colored_label(c.secondary, task.label());
+            ui.colored_label(c.secondary, task.label(t));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if toolbar_button(ui, "设置", 72., Icon::Settings)
-                .on_hover_text("投屏、设备维护和 MCP")
+            if toolbar_button(ui, t.settings, 72., Icon::Settings)
+                .on_hover_text(t.settings_hint)
                 .clicked()
             {
                 self.toggle_panel(Page::Settings);
             }
             let label = if self.device.is_some() {
-                "ESP32 已连接"
+                t.esp_connected
             } else if self.prefs.reconnect.is_some() {
-                "ESP32 重连中"
+                t.esp_reconnecting
             } else {
-                "连接 ESP32"
+                t.connect_esp
             };
             if toolbar_button(ui, label, 124., Icon::Board).clicked() {
                 self.toggle_panel(Page::Desk);
             }
             if (!live || !self.hub.video.input_allowed())
                 && (self.device.is_some() || paused)
-                && super::stage::pause_button(ui, paused, c).clicked()
+                && super::stage::pause_button(ui, paused, c, t).clicked()
             {
                 self.pause(!paused);
             }
@@ -53,6 +54,7 @@ impl Desktop {
     }
 
     pub(super) fn inspector_view(&mut self, ui: &mut Ui, body: Rect, progress: f32) -> Rect {
+        let t = self.labels();
         let expanded = self.panel.is_some();
         let width = if expanded {
             (body.width() * 0.292).clamp(280., 338.)
@@ -92,13 +94,13 @@ impl Desktop {
                     .max_rect(bounds.shrink2(vec2(10., 14.)))
                     .layout(Layout::top_down(Align::Center)),
                 |ui| {
-                    if icon_button(ui, Icon::Panel, "展开侧栏").clicked() {
+                    if icon_button(ui, Icon::Panel, t.expand_sidebar).clicked() {
                         self.open_panel(Some(Page::Desk));
                     }
                     ui.separator();
                     for (page, icon, label) in [
-                        (Page::Desk, Icon::Pointer, "操控"),
-                        (Page::Settings, Icon::Settings, "设置"),
+                        (Page::Desk, Icon::Pointer, t.controls),
+                        (Page::Settings, Icon::Settings, t.settings),
                         (Page::Mcp, Icon::Terminal, "MCP"),
                     ] {
                         if icon_button(ui, icon, label).clicked() {
@@ -112,6 +114,7 @@ impl Desktop {
     }
 
     pub(super) fn receiver_footer(&mut self, ui: &mut Ui, live: bool) {
+        let t = self.labels();
         let c = colors(ui);
         if self.stop.is_none() && !self.stopping {
             return;
@@ -122,15 +125,15 @@ impl Desktop {
             for (icon, label, enabled, hint) in [
                 (
                     Icon::Shield,
-                    "配对码保护",
+                    t.pin_protection,
                     !self.compatibility,
-                    "与兼容投屏互斥。开启后使用配对码接收",
+                    t.pin_protection_hint,
                 ),
                 (
                     Icon::Mirror,
-                    "兼容投屏",
+                    t.compatibility,
                     self.compatibility,
-                    "开启后免配对码，需本机确认。仅限可信网络",
+                    t.compatibility_hint,
                 ),
             ] {
                 symbol(ui, icon, c.secondary);
@@ -147,26 +150,22 @@ impl Desktop {
             }
         })
         .response
-        .on_disabled_hover_text("停止当前镜像后可切换接收方式");
+        .on_disabled_hover_text(t.stop_before_switch);
         if change {
             self.stop_air(true);
             return;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if self.stop.is_some()
-                && toolbar_button(ui, "停止接收", 96., Icon::Stop)
-                    .on_hover_text("断开投屏并停止在局域网中广播。关闭窗口后仍保留当前投屏。")
+                && toolbar_button(ui, t.stop_receiving, 96., Icon::Stop)
+                    .on_hover_text(t.stop_hint)
                     .clicked()
             {
                 self.stop_air(false);
             }
-            if live && ui.available_width() > 165. {
-                ui.label(
-                    RichText::new("关闭窗口后继续投屏")
-                        .size(12.)
-                        .color(c.secondary),
-                )
-                .on_hover_text("重新打开可继续查看。要断开投屏，请点「停止接收」。");
+            if live && note_width(ui, t.keep_receiving) <= ui.available_width() {
+                ui.label(RichText::new(t.keep_receiving).size(12.).color(c.secondary))
+                    .on_hover_text(t.keep_receiving_hint);
             }
         });
     }

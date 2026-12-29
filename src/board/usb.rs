@@ -1,5 +1,6 @@
 //! A COM number is a hint for display, never proof of a board's identity.
 use super::{devices, field, identify, Client, Port};
+use crate::i18n::msg;
 use anyhow::{anyhow, ensure, Context, Result};
 use iphone_mcp_link::LinkError;
 
@@ -69,10 +70,8 @@ fn select(ports: &[Candidate], port: &str, saved: Option<&UsbTarget>) -> Result<
             },
         }
     });
-    let (p, serial) = matching
-        .next()
-        .context("未发现运行 Tapveo 固件的 ESP32，请检查 USB 数据线和固件")?;
-    ensure!(matching.next().is_none(), "发现多块控制板，请手动选定串口");
+    let (p, serial) = matching.next().context(msg::USB_ABSENT)?;
+    ensure!(matching.next().is_none(), msg::PICK_SERIAL);
     // A manually selected board may share a factory placeholder with a peer.
     let unique = serial.as_ref().filter(|id| {
         !ports
@@ -91,12 +90,12 @@ fn verify(
     mut target: UsbTarget,
     saved: Option<&UsbTarget>,
 ) -> Result<Option<UsbTarget>> {
-    identify(client).map_err(|_| anyhow!("无法识别此固件，请检查数据线，关闭占用串口的程序。"))?;
+    identify(client).map_err(|_| anyhow!(msg::USB_FIRMWARE))?;
     target.mac = match client.command("wifi status") {
         Ok(status) => mac_address(&status),
         // A legacy board may not implement this read-only command.
         Err(LinkError::Device { .. }) => None,
-        Err(_) => return Err(anyhow!("读取 Wi-Fi 状态失败")),
+        Err(_) => return Err(anyhow!(msg::WIFI_READ)),
     };
     if let Some(t) = saved {
         let same = if t.mac.is_some() {
@@ -104,7 +103,7 @@ fn verify(
         } else {
             t.serial.is_some() && target.serial == t.serial
         };
-        ensure!(same, "设备已变更。请刷新串口并确认目标设备");
+        ensure!(same, msg::DEVICE_CHANGED);
     }
     Ok((target.mac.is_some() || target.serial.is_some()).then_some(target))
 }
@@ -120,10 +119,7 @@ pub fn open_usb(port: &str, saved: Option<&UsbTarget>) -> Result<(Client, Option
         .filter(|t| t.mac.is_none() || saved.is_some_and(|old| old.mac.is_none()))
     {
         let current = select(&candidates()?, "", Some(t))?;
-        ensure!(
-            current.port == t.port,
-            "设备已变更。请刷新串口并确认目标设备"
-        );
+        ensure!(current.port == t.port, msg::DEVICE_CHANGED);
     }
     Ok((client, identity))
 }

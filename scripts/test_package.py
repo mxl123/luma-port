@@ -1,10 +1,12 @@
 """Guard distribution archives against debug fixtures and wrong target binaries."""
+import plistlib
 import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from package import MAC_ARCHES, mac_executable, windows_executable
+from package import MAC_ARCHES, mac_bundle, mac_executable, windows_executable
 
 
 class ReleaseBinaryTests(unittest.TestCase):
@@ -98,6 +100,22 @@ class ReleaseBinaryTests(unittest.TestCase):
                 mac_executable({"aarch64": self.path})
             with self.assertRaisesRegex(ValueError, "Test fixtures"):
                 windows_executable(self.path)
+
+    def test_mac_bundle_localizes_network_permission_before_signing(self):
+        root = self.path.parent
+        executable = root / "aarch64-apple-darwin/release/lumaport"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(struct.pack("<4I", 0xfeedfacf, MAC_ARCHES["aarch64"][0], 0, 2) + bytes(32))
+        with patch("package.subprocess.run"):
+            mac_bundle(root, root, "signer", "aarch64")
+        contents = root / "LumaPort.app/Contents"
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleLocalizations"], ["en", "zh-Hans"])
+        for locale, word in [("en", "mirroring"), ("zh-Hans", "屏幕镜像")]:
+            strings = contents / f"Resources/{locale}.lproj/InfoPlist.strings"
+            text = strings.read_text(encoding="utf-16")
+            self.assertIn('"NSLocalNetworkUsageDescription"', text)
+            self.assertIn(word, text)
 
 
 class IconTests(unittest.TestCase):

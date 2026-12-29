@@ -110,12 +110,13 @@ impl Desktop {
     }
 
     fn diagnostics_card(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         ui.set_width(374.);
         ui.spacing_mut().item_spacing.y = 9.;
         section(
             ui,
             Icon::Clock,
-            "连接诊断",
+            t.diagnostics,
             concat!("v", env!("CARGO_PKG_VERSION")),
             false,
         );
@@ -131,21 +132,21 @@ impl Desktop {
             if ui
                 .add_enabled(
                     self.task.is_none() && self.device.is_some(),
-                    Button::new("检查连接"),
+                    Button::new(t.check_connection),
                 )
-                .on_hover_text("只读取控制板状态，不发送点击或按键")
+                .on_hover_text(t.read_only)
                 .clicked()
             {
                 self.action("status", json!({}));
             }
-            if ui.button("复制诊断数据").clicked() {
+            if ui.button(t.copy_report).clicked() {
                 ui.ctx()
                     .copy_text(serde_json::to_string_pretty(&self.report()).unwrap());
-                self.toast("已复制诊断数据");
+                self.toast(msg::REPORT_COPIED);
                 ui.close();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("关闭").clicked() {
+                if ui.button(t.close).clicked() {
                     ui.close();
                 }
             });
@@ -153,48 +154,49 @@ impl Desktop {
     }
 
     fn diagnostics_body(&mut self, ui: &mut Ui) {
+        let t = self.labels();
         let c = colors(ui);
         let board = match self.board_link() {
-            _ if self.task == Some(Task::Status) => "正在检查",
-            "usb" => "USB 已连接",
-            "wifi" => "Wi-Fi 已连接",
-            "connected" => "已连接",
-            "reconnecting" => "正在重连",
-            _ => "未连接",
+            _ if self.task == Some(Task::Status) => t.checking,
+            "usb" => t.usb_connected,
+            "wifi" => t.wifi_connected,
+            "connected" => t.connected,
+            "reconnecting" => t.reconnecting,
+            _ => t.disconnected,
         };
         let phone = match self.phone_route() {
-            "ble" => "蓝牙 HID 已连接",
-            "usb" => "USB HID 已连接",
-            "none" => "等待手机连接",
-            _ => "未连接",
+            "ble" => t.ble_route,
+            "usb" => t.usb_route,
+            "none" => t.waiting_phone,
+            _ => t.disconnected,
         };
         let stream = match self.mirror_state() {
-            "unconfirmed" => "等待确认",
-            "connected" => "正在投屏",
-            _ => "未连接",
+            "unconfirmed" => t.unconfirmed,
+            "connected" => t.mirroring,
+            _ => t.disconnected,
         };
         let pointer = if self.hub.control.paused() {
-            "操控已暂停"
+            t.input_paused
         } else if self.device.is_none() {
-            "未检查"
+            t.unchecked
         } else if self
             .device
             .as_ref()
             .is_some_and(|d| d["calibrated"] == true)
         {
-            "已保存校准"
+            t.saved_calibration
         } else {
-            "未校准"
+            t.uncalibrated
         };
         Grid::new("connection_state")
             .min_col_width(100.)
             .spacing(vec2(10., 6.))
             .show(ui, |ui| {
                 for (name, state) in [
-                    ("电脑与控制板", board),
-                    ("手机输入", phone),
-                    ("屏幕镜像", stream),
-                    ("指针校准", pointer),
+                    (t.board_link, board),
+                    (t.phone_input, phone),
+                    (t.screen_mirroring, stream),
+                    (t.pointer_calibration, pointer),
                 ] {
                     ui.colored_label(c.secondary, name);
                     ui.label(state);
@@ -202,9 +204,9 @@ impl Desktop {
                 }
             });
         if self.phone_route() == "none" {
-            note(ui, "请在 iPhone 蓝牙设置中连接控制板。");
+            note(ui, t.connect_bluetooth);
         } else if self.device.is_some() {
-            note(ui, "请核对投屏与控制板连接的是同一部手机。");
+            note(ui, t.check_phone);
             self.pointer_verification(ui);
         }
         rule(ui);
@@ -214,22 +216,16 @@ impl Desktop {
                 frame.rgb.width(),
                 frame.rgb.height(),
                 if frame.at.elapsed().as_secs() > 1 {
-                    "画面静止".to_owned()
+                    t.still.to_owned()
                 } else if frame.fps < 0.1 {
-                    "采样中".to_owned()
+                    t.sampling.to_owned()
                 } else {
                     format!("{:.1} fps", frame.fps)
                 }
             ));
-            note(
-                ui,
-                format!(
-                    "上一秒最大帧间隔 {} ms。静止画面可能暂停送帧。",
-                    frame.max_gap_ms
-                ),
-            );
+            note(ui, t.frame_gap(frame.max_gap_ms));
         } else {
-            note(ui, "投屏后显示解码与预览耗时。");
+            note(ui, t.timings_hint);
         }
         let preview = self.preview_window.report();
         let timings = &self.hub.control.timings;
@@ -240,18 +236,18 @@ impl Desktop {
             .min_col_width(74.)
             .spacing(vec2(10., 7.))
             .show(ui, |ui| {
-                for text in ["本机耗时", "中位数", "P95", "样本数"] {
+                for text in [t.local_time, t.median, "P95", t.samples] {
                     ui.colored_label(c.secondary, text);
                 }
                 ui.end_row();
                 for (title, item) in [
-                    ("本机手势", &input["desktop_pointer"]),
-                    ("MCP 点击", &input["mcp_tap"]),
-                    ("移动应答", &input["board_move"]),
-                    ("单击应答", &input["board_click"]),
-                    ("连接检查", &status),
-                    ("视频解码", &preview["decode"]),
-                    ("预览准备", &preview["publish_to_ui"]),
+                    (t.local_gesture, &input["desktop_pointer"]),
+                    (t.mcp_tap, &input["mcp_tap"]),
+                    (t.move_ack, &input["board_move"]),
+                    (t.click_ack, &input["board_click"]),
+                    (t.status, &status),
+                    (t.video_decode, &preview["decode"]),
+                    (t.preview, &preview["publish_to_ui"]),
                 ] {
                     ui.label(title);
                     for p in ["p50_ms", "p95_ms"] {
@@ -266,14 +262,8 @@ impl Desktop {
                 }
             });
         rule(ui);
-        note(
-            ui,
-            "本机手势含定位、长按和拖动。MCP 点击返回截图时，耗时包含等待画面的时间。控制板应答已计入操作耗时。",
-        );
-        note(
-            ui,
-            "预览准备从解码完成计至界面提交纹理。保留最近 120 帧，各操作和指令分别保留最近 64 次。复制内容不含地址、密钥、输入内容或画面。",
-        );
+        note(ui, t.timings_help);
+        note(ui, t.report_help);
     }
 }
 

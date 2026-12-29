@@ -122,9 +122,9 @@ impl Session {
                 .detector
                 .ring
                 .clone()
-                .context("未配置指针圆环")?,
+                .context(msg::NO_RING)?,
         };
-        ensure!(!observer.map.landscape(), "请保持手机竖屏");
+        ensure!(!observer.map.landscape(), msg::KEEP_UPRIGHT);
         let interval = cfg
             .interval_ms
             .map_or_else(|| "auto".to_owned(), |v| v.to_string());
@@ -256,19 +256,19 @@ impl Control {
         self.refresh_status(state)?;
         let fast = state.fast;
         let session = self.admit(state, epoch, false)?;
-        ensure!(session.route.is_some(), "请先连接手机与控制板");
+        ensure!(session.route.is_some(), msg::LINK_PHONE);
         session
             .guard
             .begin_frames(true, session.actions.motion().cfg.screen)?;
         self.verification.lock().unwrap().take();
         self.estimate_grant.lock().unwrap().take();
-        ensure!(self.is_current(key), "投屏已变化，请重新验证");
+        ensure!(self.is_current(key), msg::VERIFY_AGAIN);
         session.guard.verifying(true);
         let result = self.check_and_recover(session, key, recover);
         session.guard.verifying(false);
         session.reset_pointer(fast);
         let report = result?;
-        ensure!(self.is_current(key), "投屏已变化，请重新验证");
+        ensure!(self.is_current(key), msg::VERIFY_AGAIN);
         *self.verification.lock().unwrap() = Some((key, report.clone()));
         Ok(report)
     }
@@ -280,7 +280,7 @@ impl Control {
             self.interrupt();
         }
         result?;
-        ensure!(self.is_current(key), "控制板或投屏已变化，请重新验证");
+        ensure!(self.is_current(key), msg::DEVICE_VERIFY);
         Ok(())
     }
 

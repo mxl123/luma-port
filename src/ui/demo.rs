@@ -6,6 +6,9 @@ impl Desktop {
         let dir = folder.join("layout-test").join("lumaport");
         let mut prefs = Settings::create(&dir);
         prefs.pin = "2468".into();
+        if let Ok(language) = std::env::var("LUMAPORT_TEST_LANGUAGE") {
+            prefs.language = serde_json::from_value(Value::String(language)).unwrap_or_default();
+        }
         let replay = std::env::var("LUMAPORT_TEST_REPLAY")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -19,7 +22,6 @@ impl Desktop {
         } else {
             ThemePreference::Light
         });
-        app.air = "等待投屏".into();
         app.stop = Some(tokio::sync::oneshot::channel().0);
         app.server = Some(Ok(app.prefs.port));
         if let Some(count) = replay {
@@ -38,7 +40,6 @@ impl Desktop {
         self.panel = Some(Page::Desk);
         self.manual_size_override = true;
         self.compatibility = pending;
-        self.air = if pending { "待确认" } else { "正在投屏" }.into();
         self.detected_model = Some("iPhone 16 Plus".into());
         self.device = Some(json!({"route":"ble","ble":"secured","calibrated":true,
             "endpoint": if cfg!(windows) { "COM4" } else { "/dev/cu.usbmodem1101" }}));
@@ -230,8 +231,7 @@ impl Desktop {
             }
             66 => {
                 self.shortcut_keys = false;
-                self.error =
-                    Some("未找到可靠的指针。请开启辅助触控，将指针设为红色，然后重新校准。".into());
+                self.error = Some(msg::POINTER_LOST);
             }
             84.. => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}

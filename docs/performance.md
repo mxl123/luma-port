@@ -195,4 +195,5 @@ cat "$folder/replay.json"
 - macOS 设置 `LUMAPORT_TEST_BACKGROUND=1` 请求后台启动。另加 `LUMAPORT_TEST_NO_ACTIVITY=1` 可关闭活动标记。
 - Windows 使用同一条编译命令，在 PowerShell 中把输出目录绝对路径设为 `$env:LUMAPORT_LAYOUT_TEST`，把 `$env:LUMAPORT_TEST_REPLAY` 设为 `"2400"`，运行 `.\target\release\lumaport.exe`。可将 `LUMAPORT_TEST_PRESENT` 设为 `fifo1` 或 `immediate` 对比上述前两种模式。
 - 回放时设 `LUMAPORT_TEST_SIZE=960x690` 或 `720x390`，用 `LUMAPORT_TEST_MOTION=1` 同时验证动效。保留输出目录变量，去掉回放帧数变量可生成 12 种界面状态截图。可用 `LUMAPORT_TEST_DARK=1` 和 `LUMAPORT_TEST_SIZE=840x610` 检查深色和小窗口。设置了自定义 Cargo 输出目录时，相应调整可执行文件位置。
+- 更新 README 截图时使用 `LUMAPORT_TEST_SIZE=1040x740`，分别指定 `LUMAPORT_TEST_LANGUAGE=en` 和 `LUMAPORT_TEST_LANGUAGE=zh-CN`。从各自输出目录取浅色和深色的 `board.png`（语言设置）以及浅色的 `live.png`（操控）。
 - 退出测试环境后重新运行 `cargo build --release --locked` 生成发行程序。正式构建不包含回放或布局测试入口。真实连接的只读采样见[实机验收](production.md)。

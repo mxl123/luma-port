@@ -26,11 +26,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/lumaport-dark.png">
-    <img src="docs/lumaport.png" width="860" alt="LumaPort waiting for iPhone mirroring with Connect ESP32 and Settings at the top right">
+    <img src="docs/lumaport.png" width="860" alt="LumaPort waiting for iPhone mirroring with English selected in Settings">
   </picture>
 </p>
 
-The interface and detailed guides are in Chinese. This guide pairs English instructions with the labels you’ll see in the app. The [Windows controls](docs/lumaport-windows.png) and [pairing, mirroring and pause demo](docs/lumaport-motion.mp4) use synthetic data from a Windows build running under Wine.
+Open **Settings → Language** (设置 → 语言) to switch between English and Simplified Chinese. The change takes effect immediately and is saved on this computer. **System** uses Simplified Chinese when the system language is Chinese and English otherwise. This setting leaves the iPhone keyboard unchanged.
+
+The [Windows controls screenshot](docs/lumaport-windows.png) and [pairing, mirroring and pause demo](docs/lumaport-motion.mp4) use simulated devices. The detailed guides are in Chinese.
 
 ## Open the app
 
@@ -64,13 +66,13 @@ Mirroring is video only. You can preview landscape video, but coordinate-based i
 
 In Controls (操控), double-click the scroll speed slider to reset it to 100%. Enable Pointer Guides (指针辅助) to see phone coordinates. Keyboard (键盘输入) reveals the key controls. Copy Frame (复制画面) sends the original frame of the approved session to the system clipboard.
 
-> **Still unable to connect after entering the PIN?** Click Compatibility Mode (兼容投屏) on the computer and select **LumaPort Link** on the iPhone. This allows devices on the same network to start mirroring without a PIN. Check the preview before clicking Confirm Session (确认本次投屏). MCP screenshots and input stay blocked until you approve each new phone session. Approval can survive desktop restarts while that same stream remains active. [Troubleshoot mirroring](docs/receiver.md)
+> **Still unable to connect after entering the PIN?** Click Compatibility mode (兼容投屏) on the computer and select **LumaPort Link** on the iPhone. This allows devices on the same network to start mirroring without a PIN. Check the preview before clicking Confirm Session (确认本次投屏). MCP screenshots and input stay blocked until you approve each new phone session. Approval can survive desktop restarts while that same stream remains active. [Troubleshoot mirroring](docs/receiver.md)
 
 ### Restart or reconnect
 
 - **Screen.** A desktop restart reuses the running receiver. To pick up receiver changes after an upgrade, stop receiving, reopen the app and mirror again. You can also stop the receiver with `--stop-receiver`. [Receiver lifecycle](docs/receiver.md#重启桌面时保留投屏)
 - **Board.** After a successful manual connection, LumaPort checks the USB identity or authenticates with the saved Wi-Fi endpoint and key on startup and after link loss. Automatic reconnection never moves the pointer or replays input. Choose Disconnect (断开) or Stop reconnecting (停止自动重连) to forget the selection. [Board connections](docs/board.md#自动重连)
-- **Read-only check.** Open Settings → Connection Diagnostics (设置 → 连接诊断) or run `python scripts/check_live.py --require-stream --require-hid` from the project or extracted ZIP. This checks connectivity without moving the pointer.
+- **Read-only check.** Open Settings → Diagnostics (设置 → 连接诊断) or run `python scripts/check_live.py --require-stream --require-hid` from the project or extracted ZIP. This checks connectivity without moving the pointer.
 
 ## Type Simplified Chinese on Windows
 
@@ -100,7 +102,7 @@ Replace the entire `url` value with the address copied from the app. Start with 
 
 > Call `screen_info` and `stream_status`, then use `screenshot` to describe the screen. If a board is connected, check `status` too. Don’t click or type yet.
 
-On a safe portrait screen, open Settings → Connection Diagnostics and choose Verify and Repair Pointer (验证并修复指针). MCP clients can call `verify_pointer` to move the pointer without clicking and check where it lands. Set `recover=true` to allow one calibration attempt and a second check if needed. Check `verified` before tapping.
+On a safe portrait screen, open Settings → Diagnostics and choose Verify and Repair Pointer (验证并修复指针). MCP clients can call `verify_pointer` to move the pointer without clicking and check where it lands. Set `recover=true` to allow one calibration attempt and a second check if needed. Check `verified` before tapping.
 
 When you know where the result will appear, ask `tap` to watch that region. These example `params` for `tools/call` tap **8** in Calculator and watch the upper-right part of the display on the test phone’s 414 × 736 portrait grid.
 
@@ -136,7 +138,7 @@ Windows x64, USB serial to the board, Bluetooth HID to the phone at a 15 ms inte
 
 Desktop timing starts at a simulated mouse-down and includes a 30 ms hold and the wait for gesture completion. MCP timing covers the local request and response without a screenshot. Both exclude AI inference and the time for the resulting interface change to appear. One desktop tap took 688.3 ms. The first tap after an idle period can also take longer.
 
-Use `observe=true` when the result matters. In a separate test, tapping Cancel near the screen edge and waiting for the updated image took 820.3 ms. Choose Low Latency (低延迟) in Settings and reconnect mirroring to request a 1080-pixel long edge at up to 60 fps. [Test conditions and limits](docs/performance.md) · [Device checklist](docs/production.md) · [Historical 0.1.1 screenshot timings](docs/latency-0.1.1.csv)
+Use `observe=true` when the result matters. In a separate test, tapping Cancel near the screen edge and waiting for the updated image took 820.3 ms. Choose Fast (低延迟) under Settings → Video quality and reconnect mirroring to request a 1080-pixel long edge at up to 60 fps. [Test conditions and limits](docs/performance.md) · [Device checklist](docs/production.md) · [Historical 0.1.1 screenshot timings](docs/latency-0.1.1.csv)
 
 ## Access and privacy
 

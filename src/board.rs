@@ -6,6 +6,7 @@ mod usb;
 pub use flash::{flash, FIRMWARE_VERSION};
 pub use usb::{open_usb, UsbTarget};
 
+use crate::i18n::msg;
 use anyhow::{bail, ensure, Context, Result};
 use iphone_mcp_link::{
     discover::{FW_PID, FW_VID},
@@ -34,7 +35,7 @@ pub struct Info {
 
 fn devices() -> Result<Vec<(Port, UsbPortInfo)>> {
     let mut devices = Vec::new();
-    for p in serialport::available_ports().context("无法读取 USB 串口列表")? {
+    for p in serialport::available_ports().context(msg::PORT_LIST)? {
         // On macOS tty.* and cu.* are two handles for the same device.
         if cfg!(target_os = "macos") && p.port_name.starts_with("/dev/tty.") {
             continue;
@@ -66,7 +67,7 @@ pub fn ports() -> Result<Vec<Port>> {
 fn serial(port: &str) -> Result<Client> {
     ensure!(
         ports()?.iter().any(|p| p.name == port && !p.bootloader),
-        "请连接运行 Tapveo 固件的 XIAO ESP32-S3 并刷新串口"
+        msg::TAPVEO_SERIAL
     );
     Ok(Client::serial(Some(port.to_owned())))
 }
@@ -81,21 +82,21 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 fn identify(client: &mut Client) -> Result<String> {
     let pong = client
         .command("ping")
-        .map_err(|e| anyhow::anyhow!("串口未响应。请检查数据线，关闭占用串口的程序。{e}"))?;
-    ensure!(pong == "pong", "串口未返回 Tapveo 握手响应");
-    let identity = client.version().context("无法读取固件版本")?;
+        .map_err(|_| anyhow::anyhow!(msg::NO_REPLY))?;
+    ensure!(pong == "pong", msg::HANDSHAKE);
+    let identity = client.version().context(msg::VERSION_READ)?;
     ensure!(
         field(&identity, "fw") == Some("iphone-mcp"),
-        "无法识别此固件，已停止操作"
+        msg::UNKNOWN_FIRMWARE
     );
-    let version = field(&identity, "ver").context("固件未返回版本号")?;
-    ensure!(!version.is_empty(), "固件未返回版本号");
+    let version = field(&identity, "ver").context(msg::VERSION_MISSING)?;
+    ensure!(!version.is_empty(), msg::VERSION_MISSING);
     Ok(version.to_owned())
 }
 
 fn parse_wifi(version: &str, status: &str) -> Result<Info> {
-    let wifi = field(status, "state").context("固件未返回 Wi-Fi 状态")?;
-    let tcp = field(status, "tcp").context("固件未返回 TCP 状态")?;
+    let wifi = field(status, "state").context(msg::WIFI_MISSING)?;
+    let tcp = field(status, "tcp").context(msg::TCP_MISSING)?;
     let ip = field(status, "ip")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
         .filter(|ip| {
@@ -119,26 +120,24 @@ pub fn inspect(port: &str) -> Result<Info> {
     let version = identify(&mut client)?;
     parse_wifi(
         &version,
-        &client
-            .command("wifi status")
-            .context("读取 Wi-Fi 状态失败")?,
+        &client.command("wifi status").context(msg::WIFI_READ)?,
     )
 }
 
 fn validate(ssid: &str, password: &str, token: &str) -> Result<()> {
     for (name, value, limit) in [
-        ("网络名", ssid, 32),
-        ("密码", password, 64),
-        ("控制密钥", token, 128),
+        (msg::NETWORK_NAME, ssid, 32),
+        (msg::PASSWORD, password, 64),
+        (msg::CONTROL_KEY, token, 128),
     ] {
-        ensure!(value.len() <= limit, "{name}最多 {limit} 个 UTF-8 字节");
+        ensure!(value.len() <= limit, msg::field_limit(&name, limit));
         ensure!(
             !value.chars().any(char::is_control),
-            "{name}不能包含控制字符"
+            msg::control_characters(&name)
         );
     }
-    ensure!(!ssid.is_empty(), "请输入 2.4 GHz 网络名");
-    ensure!(!token.trim().is_empty(), "控制密钥不能为空");
+    ensure!(!ssid.is_empty(), msg::ENTER_NETWORK);
+    ensure!(!token.trim().is_empty(), msg::EMPTY_KEY);
     Ok(())
 }
 
@@ -163,37 +162,29 @@ fn configure(
     let version = identify(client)?;
     // Verify support before the first persistent write. Never show echoed
     // command text or untrusted error details from credential writes.
-    let status = client
-        .command("wifi status")
-        .context("无法读取 Wi-Fi 配置")?;
+    let status = client.command("wifi status").context(msg::WIFI_CONFIG)?;
     ensure!(
         field(&status, "config_pending").is_some(),
-        "请先更新 Tapveo 固件"
+        msg::UPDATE_FIRST
     );
     for (key, value, label) in [
-        ("ssid", ssid, "网络名"),
-        ("pass", password, "密码"),
-        ("token", token, "控制密钥"),
+        ("ssid", ssid, msg::NETWORK_NAME),
+        ("pass", password, msg::PASSWORD),
+        ("token", token, msg::CONTROL_KEY),
     ] {
         client
             .command(&format!("wifi {key} {value}"))
-            .map_err(|_| anyhow::anyhow!("写入{label}失败，配置可能只保存了一部分。请重新配网"))?;
+            .map_err(|_| anyhow::anyhow!(msg::field_failed(&label)))?;
     }
-    client
-        .command("wifi on")
-        .context("配置已写入，启用 Wi-Fi 失败")?;
-    client
-        .command("wifi reconnect")
-        .context("配置已写入，重连失败")?;
+    client.command("wifi on").context(msg::WIFI_ENABLE)?;
+    client.command("wifi reconnect").context(msg::WIFI_RETRY)?;
 
     // The firmware defers the restart by 200 ms. Never report the previous
     // IP or an acknowledgement as a successful connection.
     let deadline = Instant::now() + timeout;
     loop {
         sleep(Duration::from_millis(400));
-        let status = client
-            .command("wifi status")
-            .context("配置已写入，查询入网状态失败")?;
+        let status = client.command("wifi status").context(msg::WIFI_CHECK)?;
         let info = parse_wifi(&version, &status)?;
         if info.ip.is_some()
             && matches!(info.tcp.as_str(), "listening" | "client" | "authenticating")
@@ -204,7 +195,7 @@ fn configure(
         }
         if Instant::now() >= deadline {
             let reason = field(&status, "last_disc_reason").unwrap_or("-");
-            bail!("已写入配置，尚未确认入网。Wi-Fi {}，TCP {}，断开原因 {reason}。请检查 2.4 GHz 网络和密码", info.wifi, info.tcp);
+            bail!(msg::wifi_pending(&info.wifi, &info.tcp, reason));
         }
     }
 }
@@ -289,6 +280,13 @@ mod tests {
         ]);
         let err = configure(&mut client, "net", "secret", "token", Duration::ZERO).unwrap_err();
         assert!(!format!("{err:#}").contains("secret"));
+        let message = crate::i18n::msg::from_error(&err);
+        let english = message.text(crate::i18n::Language::English);
+        assert!(english.contains("Password"), "{english}");
+        assert!(!english.contains("secret"));
+        assert!(message
+            .text(crate::i18n::Language::Chinese)
+            .contains("密码"));
     }
 
     #[test]

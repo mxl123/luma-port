@@ -1,4 +1,7 @@
-use crate::video::Size;
+use crate::{
+    i18n::{msg, Language},
+    video::Size,
+};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,6 +31,8 @@ pub struct Settings {
     pub reconnect: Option<Reconnect>,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub language: Language,
     #[serde(default)]
     pub quality: crate::receiver::QualityMode,
     #[serde(default)]
@@ -70,7 +75,7 @@ pub fn secret() -> String {
 impl Settings {
     pub fn dir() -> Result<PathBuf> {
         Ok(std::env::home_dir()
-            .context("无法找到用户目录")?
+            .context(msg::HOME)?
             .join(".config")
             .join("lumaport"))
     }
@@ -99,9 +104,25 @@ impl Settings {
             board_key: String::new(),
             reconnect: None,
             paused: false,
+            language: Language::System,
             quality: Default::default(),
             pointer: Default::default(),
         }
+    }
+
+    // A second instance cannot take the lock and must never create or repair
+    // settings. Read only the preference needed to display startup notices.
+    pub fn saved_language(dir: &Path) -> Language {
+        #[derive(Deserialize)]
+        struct Preference {
+            #[serde(default)]
+            language: Language,
+        }
+        fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Preference>(&bytes).ok())
+            .map(|p| p.language)
+            .unwrap_or_default()
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
@@ -111,8 +132,7 @@ impl Settings {
             s.save(dir)?;
             return Ok(s);
         }
-        let mut s: Self =
-            serde_json::from_slice(&fs::read(path)?).context("无法读取 settings.json")?;
+        let mut s: Self = serde_json::from_slice(&fs::read(path)?).context(msg::SETTINGS_READ)?;
         ensure!(
             s.mcp_key.len() == 32
                 && s.mcp_key.bytes().all(|b| b.is_ascii_hexdigit())
@@ -121,7 +141,7 @@ impl Settings {
                 && s.port > 1024
                 && (100..=4096).contains(&s.size.0)
                 && (s.size.0..=4096).contains(&s.size.1),
-            "settings.json 配置错误"
+            msg::SETTINGS_INVALID
         );
         s.pointer.scroll_percent = s.pointer.scroll_percent.clamp(50, 200);
         Ok(s)
@@ -173,7 +193,7 @@ struct WriteRequest {
 }
 
 impl Writer {
-    pub fn start(dir: PathBuf, report: impl Fn(String) + Send + 'static) -> Result<Self> {
+    pub fn start(dir: PathBuf, report: impl Fn(anyhow::Error) + Send + 'static) -> Result<Self> {
         let (sender, receiver) = std::sync::mpsc::channel::<WriteRequest>();
         let thread = std::thread::Builder::new()
             .name("lumaport-settings".into())
@@ -183,7 +203,7 @@ impl Writer {
                     if let Some(receipt) = request.receipt {
                         let _ = receipt.send(result);
                     } else if let Err(err) = result {
-                        report(format!("未能保存设置。{err:#}"));
+                        report(err);
                     }
                 }
             })?;
@@ -215,12 +235,12 @@ impl Writer {
     ) -> Result<()> {
         self.sender
             .as_ref()
-            .context("设置已关闭")?
+            .context(msg::SETTINGS_CLOSED)?
             .send(WriteRequest {
                 settings: settings.clone(),
                 receipt,
             })
-            .map_err(|_| anyhow::anyhow!("设置写入任务已停止"))
+            .map_err(|_| anyhow::anyhow!(msg::SETTINGS_STOPPED))
     }
 }
 
@@ -256,14 +276,18 @@ mod tests {
     fn only_one_desktop_per_settings_directory_even_during_atomic_saves() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("luma-instance-{}", secret()));
         let owner = Settings::claim(&dir)?;
+        assert_eq!(Settings::saved_language(&dir), Language::System);
+        assert!(!dir.join("settings.json").exists());
         let mut settings = Settings::load(&dir)?;
         settings.quality = QualityMode::High;
+        settings.language = Language::Chinese;
         settings.save(&dir)?;
         let conflict = Settings::claim(&dir).unwrap_err();
         assert!(matches!(
             conflict.downcast_ref(),
             Some(fs::TryLockError::WouldBlock)
         ));
+        assert_eq!(Settings::saved_language(&dir), Language::Chinese);
         drop(owner);
         let next = Settings::claim(&dir)?;
         assert_eq!(Settings::load(&dir)?.mcp_key, settings.mcp_key);
@@ -281,8 +305,17 @@ mod tests {
         let mut legacy = serde_json::to_value(&created)?;
         legacy.as_object_mut().unwrap().remove("quality");
         legacy.as_object_mut().unwrap().remove("pointer");
+        legacy.as_object_mut().unwrap().remove("language");
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        let settings = Settings::load(&dir)?;
+        assert_eq!(settings.language, Language::System);
+        legacy["language"] = serde_json::json!("unknown");
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        assert_eq!(Settings::load(&dir)?.language, Language::System);
+        legacy["language"] = serde_json::json!("en");
         fs::write(&path, serde_json::to_vec(&legacy)?)?;
         let mut settings = Settings::load(&dir)?;
+        assert_eq!(settings.language, Language::English);
         assert_eq!(settings.quality, QualityMode::Auto);
         assert_eq!(settings.pointer.scroll_factor(), 1.);
         assert!(!settings.pointer.guides);
@@ -299,6 +332,11 @@ mod tests {
         writer.save(&settings)?;
         drop(writer);
         let saved = Settings::load(&dir)?;
+        assert_eq!(serde_json::to_value(&saved)?["language"], "en");
+        let mut chinese = saved.clone();
+        chinese.language = Language::Chinese;
+        chinese.save(&dir)?;
+        assert_eq!(Settings::load(&dir)?.language, Language::Chinese);
         assert_eq!(saved.quality, QualityMode::Smooth);
         assert_eq!(saved.pointer.scroll_factor(), -1.5);
         assert!(saved.pointer.guides);

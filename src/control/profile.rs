@@ -1,3 +1,4 @@
+use crate::i18n::{msg, Message};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,8 +27,17 @@ pub struct ProfileSummary {
 pub struct SizeSuggestion {
     pub width: u32,
     pub height: u32,
-    pub label: String,
+    // MCP has historically returned one string, independent of UI preferences.
+    #[serde(serialize_with = "serialize_label")]
+    pub label: Message,
     pub calibrated: bool,
+}
+
+fn serialize_label<S: serde::Serializer>(
+    label: &Message,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(label)
 }
 
 pub const PHONE_PRESETS: &[PhonePreset] = &[
@@ -113,7 +123,7 @@ pub fn save(dir: &Path, motion: &MotionConfig) -> Result<()> {
         motion.screen.w.round() as u32,
         motion.screen.h.round() as u32,
     );
-    ensure!(valid_size(w, h), "请设置有效的竖屏坐标尺寸（100–4096）");
+    ensure!(valid_size(w, h), msg::VALID_SIZE);
     ensure!(
         usable(
             motion,
@@ -122,7 +132,7 @@ pub fn save(dir: &Path, motion: &MotionConfig) -> Result<()> {
                 h: h as f64
             }
         ),
-        "无法保存无效的指针标定"
+        msg::BAD_CALIBRATION
     );
     let body = format!("# lumaport motion profile ({w}x{h})\n{}", motion.to_toml()?);
     // Load prefers this per-resolution file. Commit it before the legacy mirror.
@@ -132,10 +142,10 @@ pub fn save(dir: &Path, motion: &MotionConfig) -> Result<()> {
     let previous = match fs::read(&path) {
         Ok(old) => Some(old),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).context("无法读取该分辨率的标定数据"),
+        Err(e) => return Err(e).context(msg::PROFILE_READ),
     };
     crate::settings::atomic_write(&profiles, &filename, body.as_bytes())
-        .context("无法保存分辨率标定档案")?;
+        .context(msg::PROFILE_SAVE)?;
     if let Err(e) = crate::settings::atomic_write(dir, "motion.toml", body.as_bytes()) {
         // The controller serializes writers. Never leave a rejected candidate
         // as the preferred profile when the mirror could not be written.
@@ -143,7 +153,7 @@ pub fn save(dir: &Path, motion: &MotionConfig) -> Result<()> {
             Some(data) => crate::settings::atomic_write(&profiles, &filename, &data)?,
             None => fs::remove_file(path)?,
         }
-        return Err(e).context("无法保存当前指针标定");
+        return Err(e).context(msg::CALIBRATION_SAVE);
     }
     Ok(())
 }
@@ -205,52 +215,52 @@ pub fn preset_label(width: u32, height: u32) -> Option<&'static str> {
 pub fn suggest_for_model(dir: &Path, model: &str) -> Option<SizeSuggestion> {
     let (label, width, height) = match model.trim() {
         // 375 x 667 (2x)
-        "iPhone10,1" | "iPhone10,4" => ("iPhone 8", 375, 667),
-        "iPhone12,8" => ("iPhone SE (第 2 代)", 375, 667),
-        "iPhone14,6" => ("iPhone SE (第 3 代)", 375, 667),
+        "iPhone10,1" | "iPhone10,4" => ("iPhone 8".into(), 375, 667),
+        "iPhone12,8" => (msg::SE_SECOND, 375, 667),
+        "iPhone14,6" => (msg::SE_THIRD, 375, 667),
         // 414 x 736 (3x)
-        "iPhone10,2" | "iPhone10,5" => ("iPhone 8 Plus", 414, 736),
+        "iPhone10,2" | "iPhone10,5" => ("iPhone 8 Plus".into(), 414, 736),
         // 375 x 812 (3x)
-        "iPhone10,3" | "iPhone10,6" => ("iPhone X", 375, 812),
-        "iPhone11,2" => ("iPhone XS", 375, 812),
-        "iPhone12,3" => ("iPhone 11 Pro", 375, 812),
-        "iPhone13,1" => ("iPhone 12 mini", 375, 812),
-        "iPhone14,4" => ("iPhone 13 mini", 375, 812),
+        "iPhone10,3" | "iPhone10,6" => ("iPhone X".into(), 375, 812),
+        "iPhone11,2" => ("iPhone XS".into(), 375, 812),
+        "iPhone12,3" => ("iPhone 11 Pro".into(), 375, 812),
+        "iPhone13,1" => ("iPhone 12 mini".into(), 375, 812),
+        "iPhone14,4" => ("iPhone 13 mini".into(), 375, 812),
         // 414 x 896
-        "iPhone11,4" | "iPhone11,6" => ("iPhone XS Max", 414, 896),
-        "iPhone11,8" => ("iPhone XR", 414, 896),
-        "iPhone12,1" => ("iPhone 11", 414, 896),
-        "iPhone12,5" => ("iPhone 11 Pro Max", 414, 896),
+        "iPhone11,4" | "iPhone11,6" => ("iPhone XS Max".into(), 414, 896),
+        "iPhone11,8" => ("iPhone XR".into(), 414, 896),
+        "iPhone12,1" => ("iPhone 11".into(), 414, 896),
+        "iPhone12,5" => ("iPhone 11 Pro Max".into(), 414, 896),
         // 390 x 844 (3x)
-        "iPhone13,2" => ("iPhone 12", 390, 844),
-        "iPhone13,3" => ("iPhone 12 Pro", 390, 844),
-        "iPhone14,2" => ("iPhone 13 Pro", 390, 844),
-        "iPhone14,5" => ("iPhone 13", 390, 844),
-        "iPhone14,7" => ("iPhone 14", 390, 844),
-        "iPhone17,5" => ("iPhone 16e", 390, 844),
+        "iPhone13,2" => ("iPhone 12".into(), 390, 844),
+        "iPhone13,3" => ("iPhone 12 Pro".into(), 390, 844),
+        "iPhone14,2" => ("iPhone 13 Pro".into(), 390, 844),
+        "iPhone14,5" => ("iPhone 13".into(), 390, 844),
+        "iPhone14,7" => ("iPhone 14".into(), 390, 844),
+        "iPhone17,5" => ("iPhone 16e".into(), 390, 844),
         // 428 x 926 (3x)
-        "iPhone13,4" => ("iPhone 12 Pro Max", 428, 926),
-        "iPhone14,3" => ("iPhone 13 Pro Max", 428, 926),
-        "iPhone14,8" => ("iPhone 14 Plus", 428, 926),
+        "iPhone13,4" => ("iPhone 12 Pro Max".into(), 428, 926),
+        "iPhone14,3" => ("iPhone 13 Pro Max".into(), 428, 926),
+        "iPhone14,8" => ("iPhone 14 Plus".into(), 428, 926),
         // 393 x 852 (3x)
-        "iPhone15,2" => ("iPhone 14 Pro", 393, 852),
-        "iPhone15,4" => ("iPhone 15", 393, 852),
-        "iPhone16,1" => ("iPhone 15 Pro", 393, 852),
-        "iPhone17,3" => ("iPhone 16", 393, 852),
+        "iPhone15,2" => ("iPhone 14 Pro".into(), 393, 852),
+        "iPhone15,4" => ("iPhone 15".into(), 393, 852),
+        "iPhone16,1" => ("iPhone 15 Pro".into(), 393, 852),
+        "iPhone17,3" => ("iPhone 16".into(), 393, 852),
         // 430 x 932 (3x)
-        "iPhone15,3" => ("iPhone 14 Pro Max", 430, 932),
-        "iPhone15,5" => ("iPhone 15 Plus", 430, 932),
-        "iPhone16,2" => ("iPhone 15 Pro Max", 430, 932),
-        "iPhone17,4" => ("iPhone 16 Plus", 430, 932),
+        "iPhone15,3" => ("iPhone 14 Pro Max".into(), 430, 932),
+        "iPhone15,5" => ("iPhone 15 Plus".into(), 430, 932),
+        "iPhone16,2" => ("iPhone 15 Pro Max".into(), 430, 932),
+        "iPhone17,4" => ("iPhone 16 Plus".into(), 430, 932),
         // 402 x 874 (3x)
-        "iPhone17,1" => ("iPhone 16 Pro", 402, 874),
-        "iPhone18,1" => ("iPhone 17 Pro", 402, 874),
-        "iPhone18,3" => ("iPhone 17", 402, 874),
+        "iPhone17,1" => ("iPhone 16 Pro".into(), 402, 874),
+        "iPhone18,1" => ("iPhone 17 Pro".into(), 402, 874),
+        "iPhone18,3" => ("iPhone 17".into(), 402, 874),
         // 420 x 912 (3x)
-        "iPhone18,4" => ("iPhone Air", 420, 912),
+        "iPhone18,4" => ("iPhone Air".into(), 420, 912),
         // 440 x 956 (3x)
-        "iPhone17,2" => ("iPhone 16 Pro Max", 440, 956),
-        "iPhone18,2" => ("iPhone 17 Pro Max", 440, 956),
+        "iPhone17,2" => ("iPhone 16 Pro Max".into(), 440, 956),
+        "iPhone18,2" => ("iPhone 17 Pro Max".into(), 440, 956),
         _ => return None,
     };
     let calibrated = list_profiles(dir)
@@ -259,7 +269,7 @@ pub fn suggest_for_model(dir: &Path, model: &str) -> Option<SizeSuggestion> {
     Some(SizeSuggestion {
         width,
         height,
-        label: label.to_string(),
+        label,
         calibrated,
     })
 }
@@ -302,7 +312,7 @@ pub fn suggest_for_frame(dir: &Path, frame_w: u32, frame_h: u32) -> Option<SizeS
         return Some(SizeSuggestion {
             width: s.width,
             height: s.height,
-            label: format!("已保存档案 ({} × {})", s.width, s.height),
+            label: msg::saved_profile(s.width, s.height),
             calibrated: true,
         });
     }
@@ -316,8 +326,8 @@ pub fn suggest_for_frame(dir: &Path, frame_w: u32, frame_h: u32) -> Option<SizeS
         let label = PHONE_PRESETS
             .iter()
             .find(|p| p.width == s.width && p.height == s.height)
-            .map(|p| p.label.to_string())
-            .unwrap_or_else(|| format!("已保存档案 ({} × {})", s.width, s.height));
+            .map(|p| p.label.into())
+            .unwrap_or_else(|| msg::saved_profile(s.width, s.height));
         return Some(SizeSuggestion {
             width: s.width,
             height: s.height,
@@ -356,7 +366,7 @@ pub fn suggest_for_frame(dir: &Path, frame_w: u32, frame_h: u32) -> Option<SizeS
     Some(SizeSuggestion {
         width: w,
         height: h,
-        label: format!("自动估算 ({w} × {h})"),
+        label: msg::estimated_size(w, h),
         calibrated: profiles
             .iter()
             .any(|s| s.width == w && s.height == h && s.calibrated),
@@ -388,10 +398,7 @@ fn usable(m: &MotionConfig, screen: Screen) -> bool {
 }
 
 pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, MotionConfig)> {
-    ensure!(
-        valid_size(width, height),
-        "请设置有效的竖屏坐标尺寸（100–4096）"
-    );
+    ensure!(valid_size(width, height), msg::VALID_SIZE);
     let screen = Screen {
         w: width as f64,
         h: height as f64,
@@ -403,19 +410,13 @@ pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, Motio
     let per_res_path = profile_path(dir, width, height);
     let path = dir.join("motion.toml");
     let motion = if per_res_path.exists() {
-        let local = MotionConfig::load(&per_res_path).context("无法读取该分辨率的标定数据")?;
-        ensure!(
-            usable(&local, screen),
-            "该分辨率的标定参数无效，请检查 profiles/{width}x{height}.toml"
-        );
+        let local = MotionConfig::load(&per_res_path).context(msg::PROFILE_READ)?;
+        ensure!(usable(&local, screen), msg::invalid_profile(width, height));
         Some(local)
     } else if path.exists() {
-        let local = MotionConfig::load(&path).context("无法读取当前标定数据")?;
+        let local = MotionConfig::load(&path).context(msg::CALIBRATION_READ)?;
         if local.screen == screen {
-            ensure!(
-                usable(&local, screen),
-                "当前标定参数无效，请检查 motion.toml"
-            );
+            ensure!(usable(&local, screen), msg::CALIBRATION_CONFIG);
             Some(local)
         } else {
             old_motion.clone()
@@ -423,7 +424,7 @@ pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, Motio
     } else if let Some(ref m) = old_motion {
         // Only transfer the measured coefficients. The old link, credentials,
         // frame commands, and input macros never become desktop settings.
-        save(dir, m).context("无法保存导入的指针标定")?;
+        save(dir, m).context(msg::IMPORT_FAILED)?;
         Some(m.clone())
     } else {
         None
@@ -458,7 +459,7 @@ pub(super) fn load(dir: &Path, width: u32, height: u32) -> Result<(Config, Motio
                 .iter()
                 .all(|x| (0.0..=1.0).contains(x))
             && ring.hue_deg.iter().all(|x| (0.0..=360.0).contains(x)),
-        "指针圆环参数无效，请检查 config.toml"
+        msg::RING_CONFIG
     );
     config.vision.detector.ring = Some(ring);
     config.vision.source = SourceKind::InMemory;

@@ -127,7 +127,7 @@ unsafe extern "system" fn procedure(
     }
 }
 
-pub(super) fn controls(ui: &mut Ui, bar: Rect, actions: f32, writing: bool) -> bool {
+pub(super) fn controls(ui: &mut Ui, bar: Rect, actions: f32, writing: bool, t: &Labels) -> bool {
     let scale = ui.ctx().pixels_per_point();
     let px = |v: f32| (v * scale).round() as i32;
     ZONES.set(Some(Zones {
@@ -138,11 +138,7 @@ pub(super) fn controls(ui: &mut Ui, bar: Rect, actions: f32, writing: bool) -> b
     }));
     let c = colors(ui);
     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-    let zoom = if maximized {
-        "向下还原"
-    } else {
-        "最大化"
-    };
+    let zoom = if maximized { t.restore } else { t.maximize };
     let separator = pos2(bar.right() - 3. * BUTTON, bar.center().y);
     let p = ui.painter();
     p.vline(
@@ -150,7 +146,7 @@ pub(super) fn controls(ui: &mut Ui, bar: Rect, actions: f32, writing: bool) -> b
         separator.y - 9. ..=separator.y + 9.,
         Stroke::new(1_f32, c.line),
     );
-    for (index, label) in ["关闭", zoom, "最小化"].into_iter().enumerate() {
+    for (index, label) in [t.close, zoom, t.minimize].into_iter().enumerate() {
         let end = bar.right() - BUTTON * index as f32;
         let rect = bar.with_min_x(end - BUTTON).with_max_x(end);
         let response = ui.interact(rect, ui.id().with(("caption", index)), Sense::click());

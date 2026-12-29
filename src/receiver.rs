@@ -1,7 +1,7 @@
 //! AirPlay screen mirroring. The receiver process owns the connection and
 //! H.264 decoder across desktop restarts. Only decoded pixels go to the UI.
 
-use crate::video::NetworkHealth;
+use crate::{i18n::msg, video::NetworkHealth};
 use anyhow::{ensure, Context, Result};
 use openh264::{decoder::Decoder, formats::YUVSource};
 use shairplay::{
@@ -24,17 +24,6 @@ pub enum QualityMode {
     Smooth,
 }
 
-impl QualityMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::High => "高清",
-            Self::Balanced => "均衡",
-            Self::Smooth => "低延迟",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum QualityTier {
     /// 1920x1920 @ 60fps: portrait iPhones stream at ~886x1920, landscape at 1920x886.
@@ -51,14 +40,6 @@ impl QualityTier {
             Self::High => (1920, 1920, 60),
             Self::Balanced => (1440, 1440, 60),
             Self::Smooth => (1080, 1080, 60),
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::High => "高清",
-            Self::Balanced => "均衡",
-            Self::Smooth => "低延迟",
         }
     }
 
@@ -497,14 +478,13 @@ impl Stream {
                 match native.decode_avcc(data) {
                     Ok(frame) => return Ok(frame),
                     Err(error) => {
-                        payload(data, self.nal_width, &mut self.annex_b)
-                            .context("H.264 数据不完整")?;
+                        payload(data, self.nal_width, &mut self.annex_b).context(msg::H264_DATA)?;
                         return self.switch_decoder(error.into());
                     }
                 }
             }
         }
-        payload(data, self.nal_width, &mut self.annex_b).context("H.264 数据不完整")?;
+        payload(data, self.nal_width, &mut self.annex_b).context(msg::H264_DATA)?;
         if self.await_idr {
             if !has_idr(&self.annex_b) {
                 return Ok(None);
@@ -531,11 +511,11 @@ impl Stream {
     // references. Reuse the current stream headers and resume at a keyframe.
     fn switch_decoder(&mut self, cause: anyhow::Error) -> Result<Option<Picture>> {
         self.decoder = None;
-        let mut backup = VideoDecoder::software(&self.headers).context("备用解码器启动失败")?;
+        let mut backup = VideoDecoder::software(&self.headers).context(msg::BACKUP_DECODER)?;
         self.await_idr = !has_idr(&self.annex_b);
         if self.await_idr {
             self.decoder = Some(backup);
-            return Err(cause.context("已切换备用解码器，等待关键帧"));
+            return Err(cause.context(msg::WAIT_KEYFRAME));
         }
         let picture = backup.picture(&self.annex_b);
         self.decoder = Some(backup);
@@ -550,8 +530,8 @@ impl Stream {
                 self.decoder = None;
                 self.await_idr = false;
                 self.headers.clear();
-                ensure!(data.len() <= 1024 * 1024, "H.264 参数过长");
-                self.nal_width = config(data, &mut self.headers).context("H.264 参数无效")?;
+                ensure!(data.len() <= 1024 * 1024, msg::H264_LARGE);
+                self.nal_width = config(data, &mut self.headers).context(msg::H264_CONFIG)?;
                 self.decoder = Some(VideoDecoder::start(&self.headers)?);
             }
             PacketKind::Payload => {
@@ -585,7 +565,7 @@ impl Stream {
             PacketKind::HvcC => {
                 diagnostic("HEVC configuration");
                 self.decoder = None;
-                anyhow::bail!("接收器仅支持 H.264 镜像，请重新连接");
+                anyhow::bail!(msg::H264_REQUIRED);
             }
             _ => {}
         }
